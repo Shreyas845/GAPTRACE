@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+data/raw_pdfs/*.pdf
+data/processed/
+runs/
+.pytest_cache/

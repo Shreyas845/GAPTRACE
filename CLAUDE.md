@@ -1,0 +1,92 @@
+# CLAUDE.md
+
+Rules for Claude Code working in this repository. The sections below are copied
+word for word from `docs/PLAN.md` (sections 2.1, 2.3 and 5.2) because they are
+frozen agreements: changing any of them needs a new entry in `docs/DECISIONS.md`
+approved by Shreyas.
+
+## 2.1 Methodology safeguards (non-negotiable)
+
+1. No retrieved evidence never means OPEN.
+2. A high NLI score never means CLOSED.
+3. Citation relations are evidence features, never statuses.
+4. Similarity never establishes contribution-level novelty. The output never says "novel".
+5. An author-stated gap is a candidate until it is verified.
+6. Every conclusion traces to a stored, verified quote.
+7. Search coverage and retrieval limits are reported with every result.
+8. UNDETERMINED and abstention are first-class outputs.
+9. Contradicting evidence is kept, never discarded.
+10. Closure conditions are frozen and timestamped before closure-candidate retrieval.
+11. LLMs and NLI produce features. Only deterministic, versioned rules assign condition states and gap statuses.
+
+## 2.3 Vocabularies (exact spellings)
+
+| Field | Values |
+| --- | --- |
+| Gap status | OPEN, PARTIALLY_ADDRESSED, CLOSED, UNDETERMINED, plus a separate `invalid_at_source` flag. NOT_YET_VERIFIED is a UI label only, not a verdict. |
+| Condition state | UNMET, PARTLY_MET, MET, UNDETERMINED |
+| Condition review | DRAFT, VALIDATED, REJECTED, FROZEN |
+| Evidence strength | DEMONSTRATED, CLAIMED, PROPOSED |
+| Evidence adequacy | STRONG, MODERATE, WEAK, INSUFFICIENT |
+| Anticipation | ANTICIPATED, PARTIALLY_ANTICIPATED, NONE_FOUND_IN_SCOPE |
+| Gap alignment | DIRECT, ENABLING, NONE_FOUND |
+| Gap outcome | GROUNDED, TARGETS_ADDRESSED_PROBLEM, UNANCHORED |
+| Paper role | COMPETITOR, GAP_SOURCE, CLOSURE_CANDIDATE |
+| Citation relation (feature only) | SUPPORT, EXTEND, QUALIFY, REFUTE, BACKGROUND |
+
+The terms Resolved, Still Open and Uncertain are retired everywhere, including in the prototype.
+
+## 5.2 Rules for Claude Code
+
+1. Read `CLAUDE.md`, `docs/PLAN.md` and `docs/DECISIONS.md` before each phase. Work on one phase only.
+2. Order of work: a short plan, tests first, implementation, the full test suite, then a commit tagged `phase-N`.
+3. Stop rule: if the same failure survives two fix attempts, stop and write `BLOCKED.md` with the command, the error and what was tried. Never weaken a rule or a test to get past it.
+4. No new dependency, contract field or vocabulary value without a `DECISIONS.md` entry. Contract changes bump the schema version.
+5. Never fabricate data, metrics, citations or quotes. Mock outputs set `is_mock=true` and are excluded from reports and evaluation.
+6. Statuses come only from the deterministic rule modules. LLM and NLI outputs are features.
+7. Tests never call the network. External calls sit behind adapters with recorded fixtures.
+8. Never open or read `data/gold/test/`. Tune only on `data/gold/dev/`.
+9. Treat the gapverify prototype in `reference/` as read-only. Never import from it and never copy its code. Use it only for sample papers and test fixtures, and for the lessons listed in `docs/DECISIONS.md`. Rebuild everything from this plan.
+10. Windows first: use `pathlib`, document commands for PowerShell, and never use `<placeholders>` in runnable commands.
+11. Every run writes its run ID, model IDs, prompt versions and corpus snapshot ID, so any result can be reproduced.
+12. Report wording: never "novel", "proven" or "first". "Open gap" appears only next to an OPEN verdict.
+
+## PowerShell commands
+
+Run from the repository root (`C:\Users\Shreyas\Documents\GAPTRACE`). All commands
+assume `uv` is on `PATH`; if it is not, add it for the current session first:
+
+```powershell
+$env:Path = "C:\Users\Shreyas\.local\bin;$env:Path"
+```
+
+### Set up
+
+```powershell
+uv sync
+```
+
+### Test
+
+```powershell
+uv run pytest
+```
+
+### Run
+
+There is no `gaptrace run` command yet; it is a Phase 1 deliverable (see
+`docs/PLAN.md` section 9). For now, run the engine/contract modules you are
+working on directly, e.g.:
+
+```powershell
+uv run python -c "from contracts.ids import paper_id; print(paper_id(doi='10.1234/x'))"
+```
+
+### Database (Postgres + pgvector)
+
+```powershell
+docker compose up -d
+docker compose exec db psql -U gaptrace -d gaptrace -c "CREATE EXTENSION IF NOT EXISTS vector;"
+docker compose exec db psql -U gaptrace -d gaptrace -c "SELECT extname FROM pg_extension WHERE extname = 'vector';"
+docker compose down
+```

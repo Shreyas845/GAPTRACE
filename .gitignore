@@ -1,0 +1,34 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+.pytest_cache/
+
+# Virtual environments
+.venv
+
+# Secrets
+.env
+
+# Data: only data/gold/dev is tracked; everything else is rebuildable or kept out of the repo
+data/snapshots/
+data/pdfs/
+data/gold/test/
+
+# Reference prototype copy: tracked as-is except these heavy/local dirs
+reference/gapverify/.venv/
+reference/gapverify/runs/
+reference/gapverify/data/
+reference/gapverify/**/__pycache__/
+
+# Frontend
+web/node_modules/
+web/dist/
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db

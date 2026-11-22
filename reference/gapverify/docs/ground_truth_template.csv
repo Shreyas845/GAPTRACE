@@ -1,0 +1,2 @@
+paper_id,claim_text,true_status,notes
+example_paper_id,"Exact gap-claim sentence as it appears in the paper",Still Open,"which later papers you read to decide; true_status must be: Closed | Partially Addressed | Still Open"

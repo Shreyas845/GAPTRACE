@@ -1,0 +1,41 @@
+# PLANNED target stack. NOTHING HERE IS INSTALLED OR USED BY ANY CODE, and no version has been tested.
+# Every line is commented out so that `pip install -r requirements-planned.txt` installs nothing.
+# Source: the team's tech-stack plan, grouped by its staged roadmap. It is a target, not a list of mandatory
+# dependencies; where it offers a choice (Celery vs SQS, FAISS vs pgvector) pick one per deployment.
+# Stage assignment of libraries is our reading of the plan's stage goals; see README "Planned target stack".
+#
+# --- Stage 1: research-engineering foundation (all eight engines, trained + evaluated models) ---
+# sentence-transformers   # dense retrieval, cross-encoder reranking (retrieval.py has an optional, untested code path)
+# rank-bm25               # (already in requirements.txt)
+# scikit-learn            # (already in requirements.txt)
+# torch, transformers     # (already in requirements.txt) SciBERT / DeBERTa-v3 fine-tuning
+# grobid-client-python    # full-text parsing against a GROBID server (alongside PyMuPDF); the Python client name is unverified
+# faiss-cpu               # vector search, OR pgvector (Stage 2); choose one
+# bertopic                # E3 topic modelling
+# hdbscan                 # E3 clustering
+# networkx                # E3 citation-graph statistics
+# pandas                  # data processing (the plan also names Polars)
+# polars
+#
+# --- Stage 2: production-oriented engineering ---
+# fastapi
+# uvicorn                 # ASGI server for FastAPI (not named in the plan; needed to serve it)
+# psycopg[binary]         # PostgreSQL driver (plan: PostgreSQL + pgvector); the driver choice is ours
+# pgvector
+# redis
+# celery                  # background workers (plan: Celery initially; SQS on AWS)
+# langgraph               # bounded agent workflows with checkpointing (E5, E7, orchestrator)
+# mlflow                  # experiment tracking
+# boto3                   # AWS S3 and monitoring from Python
+# opentelemetry-api       # tracing; exporter packages not chosen yet
+# docker / docker compose, GitHub Actions   # tooling, not pip packages
+#
+# --- Stage 3: advanced data and infrastructure engineering ---
+# apache-airflow          # scheduled literature ingestion, corpus refresh, evaluation runs
+# prometheus-client       # metrics; Grafana is a separate service
+# terraform, AWS ECS/Fargate, SQS   # infrastructure, not pip packages
+# dvc                     # data versioning (listed in the plan's MLOps section)
+#
+# --- Stage 4: advanced AI research extensions ---
+# torch-geometric         # only if graph baselines (NetworkX) show a need for GraphSAGE / GAT
+# evidently               # drift / model monitoring

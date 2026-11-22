@@ -1,0 +1,12 @@
+# Packages the code imports (checked 2026-11-12), pinned to the versions the test suite and the Phase 1/2 runs used:
+# Python 3.14.2, Windows 11. Other Python versions are untested: relax the pins if pip cannot resolve them.
+# Not listed on purpose: sentencepiece / protobuf (tested unnecessary, DECISIONS #41) and everything in
+# requirements-planned.txt (planned, nothing imports it). huggingface_hub, scipy, tokenizers etc. come in via the packages below.
+pymupdf==2.0            # ingestion: PDF -> sentences
+numpy==2.5.4
+scikit-learn==1.9.1     # TF-IDF, logistic-regression baseline, metrics
+rank-bm25==0.2.2        # BM25 retrieval
+requests==2.34.2        # Semantic Scholar, arXiv, optional LLM labeler
+torch==2.15.0           # tested with the CPU build 2.15.0+cpu; gapclaim/relations training code and Phase 2 NLI
+transformers==5.22.1    # NLI model cross-encoder/nli-deberta-v3-small (Phase 2); SciBERT classifier code
+pytest==9.2.0           # tests only
