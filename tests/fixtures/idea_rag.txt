@@ -1,0 +1,1 @@
+I want to make retrieval-augmented question answering cheaper on a single 8 GB GPU. My idea is to compress each retrieved passage into a short summary before the reader sees it, so the reader processes fewer tokens. I expect accuracy to stay close to the uncompressed reader while inference cost drops. I would test it on open-domain question answering benchmarks.

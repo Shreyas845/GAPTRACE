@@ -44,7 +44,7 @@ def test_run_context_valid():
 
 def test_run_context_missing_required_field_fails():
     with pytest.raises(ValidationError):
-        RunContext(
+        RunContext(  # type: ignore[call-arg]  # deliberately missing as_of_date
             run_id="R-01J",
             created_at=NOW,
             producer="orchestrator@1.0",
@@ -273,7 +273,8 @@ def test_feasibility_profile_valid():
         created_at=NOW,
         producer="e7_feasibility@1.0",
         claim_id="c1",
-        ratings={"data": FeasibilityDimensionRating(rating="MODERATE", rationale="some public data exists")},
+        ratings={"data": FeasibilityDimensionRating(rating="MODERATE",
+                                                    rationale="some public data exists")},
     )
     assert profile.ratings["data"].rating == "MODERATE"
 
@@ -296,7 +297,7 @@ def test_is_mock_flag_defaults_false():
 
 def test_extra_field_rejected():
     with pytest.raises(ValidationError):
-        PaperRecord(
+        PaperRecord(  # type: ignore[call-arg]  # deliberately passes an unknown field
             created_at=NOW,
             producer="e2_corpus@1.0",
             paper_id="P-1",

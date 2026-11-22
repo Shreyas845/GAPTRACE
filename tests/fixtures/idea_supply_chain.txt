@@ -1,0 +1,1 @@
+I want to improve demand forecasting for retailers during promotions. My idea is to add promotion calendars and price changes as features to a gradient boosting forecaster. I expect forecast error during demand spikes to drop compared with a model that ignores promotions. I would evaluate it on public retail sales data from several stores.

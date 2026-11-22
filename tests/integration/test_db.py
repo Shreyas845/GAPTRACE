@@ -1,0 +1,142 @@
+from collections.abc import Callable
+
+import pytest
+from alembic.autogenerate import compare_metadata
+from alembic.migration import MigrationContext
+from sqlalchemy import Engine, func, inspect, select, text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import Session
+
+from contracts import BaseContract, GapVerdict, PaperRecord
+from core.db import Base, models, repository
+from core.db.models import APPEND_ONLY_TABLES, CONTRACT_MODELS, GapVerdictRow
+from core.db.repository import AppendOnlyViolation
+from core.provenance import ProvenanceError
+from tests.factories import ALL_FACTORIES, RUN_ID, make_gap_verdict, make_paper_record
+
+pytestmark = pytest.mark.db
+
+EXPECTED_TABLES = {
+    "alembic_version", "runs", "run_contexts", "idea_profiles", "paper_records", "paper_roles",
+    "documents", "chunks", "retrieval_hits", "evidence_records", "gap_objects",
+    "closure_conditions", "condition_assessments", "gap_verdicts", "claim_assessments",
+    "feasibility_profiles", "reports",
+}
+
+
+def count(session: Session, row_type: type[Base]) -> int:
+    query = select(func.count()).select_from(row_type).where(
+        row_type.run_id == RUN_ID)  # type: ignore[attr-defined]
+    return session.scalar(query) or 0
+
+
+def test_migration_creates_every_table_and_vector_column(engine: Engine) -> None:
+    assert set(inspect(engine).get_table_names()) == EXPECTED_TABLES
+    with engine.connect() as conn:
+        ext = conn.scalar(text("SELECT extname FROM pg_extension WHERE extname = 'vector'"))
+        col = conn.scalar(text(
+            "SELECT format_type(atttypid, atttypmod) FROM pg_attribute "
+            "WHERE attrelid = 'chunks'::regclass AND attname = 'embedding'"))
+    assert ext == "vector"
+    assert col == "vector(768)"
+
+
+def test_migration_matches_models(engine: Engine) -> None:
+    with engine.connect() as conn:
+        diff = compare_metadata(MigrationContext.configure(conn), Base.metadata)
+    assert diff == []
+
+
+def test_every_contract_has_a_table() -> None:
+    produced = {type(factory()) for factory in ALL_FACTORIES}
+    assert produced == set(CONTRACT_MODELS)
+
+
+@pytest.mark.parametrize("factory", ALL_FACTORIES, ids=lambda f: f.__name__)
+def test_contract_round_trip(session: Session, factory: Callable[[], BaseContract]) -> None:
+    record = factory()
+    assert repository.insert(session, record) is True
+    loaded = repository.load(session, type(record), run_id=RUN_ID)
+    assert loaded == [record]
+
+
+def test_reinserting_same_record_is_idempotent(session: Session) -> None:
+    paper = make_paper_record()
+    assert repository.insert(session, paper) is True
+    assert repository.insert(session, paper) is False
+    assert count(session, models.PaperRecordRow) == 1
+
+
+def test_reinserting_same_verdict_with_new_timestamp_is_idempotent(session: Session) -> None:
+    verdict = make_gap_verdict()
+    later = verdict.model_copy(update={"created_at": verdict.created_at.replace(year=2027)})
+    assert repository.insert_many(session, [verdict, later]) == 1
+    assert count(session, GapVerdictRow) == 1
+
+
+def test_reassessment_appends_a_new_row(session: Session) -> None:
+    verdict = make_gap_verdict()
+    reassessed = verdict.model_copy(update={"status": "UNDETERMINED", "rule_version": "0.2"})
+    repository.insert_many(session, [verdict, reassessed])
+    rows = repository.load(session, GapVerdict, run_id=RUN_ID)
+    assert sorted(r.status for r in rows) == ["PARTIALLY_ADDRESSED", "UNDETERMINED"]
+
+
+def test_orm_cannot_update_append_only_rows(session: Session) -> None:
+    repository.insert(session, make_gap_verdict())
+    row = session.scalars(select(GapVerdictRow).where(GapVerdictRow.run_id == RUN_ID)).one()
+    row.status = "CLOSED"
+    with pytest.raises(AppendOnlyViolation):
+        session.flush()
+
+
+def test_orm_cannot_delete_append_only_rows(session: Session) -> None:
+    repository.insert(session, make_gap_verdict())
+    row = session.scalars(select(GapVerdictRow).where(GapVerdictRow.run_id == RUN_ID)).one()
+    session.delete(row)
+    with pytest.raises(AppendOnlyViolation):
+        session.flush()
+
+
+@pytest.mark.parametrize("table", sorted(APPEND_ONLY_TABLES))
+def test_database_trigger_blocks_update_and_delete(session: Session, table: str) -> None:
+    factory = {"condition_assessments": "make_condition_assessment",
+               "gap_verdicts": "make_gap_verdict",
+               "claim_assessments": "make_claim_assessment",
+               "feasibility_profiles": "make_feasibility_profile"}[table]
+    record = next(f for f in ALL_FACTORIES if f.__name__ == factory)()
+    repository.insert(session, record)
+    for statement in (f"UPDATE {table} SET run_id = 'x' WHERE run_id = '{RUN_ID}'",
+                      f"DELETE FROM {table} WHERE run_id = '{RUN_ID}'"):
+        with pytest.raises(DBAPIError, match="append-only"):
+            with session.begin_nested():
+                session.execute(text(statement))
+
+
+def test_repository_has_no_update_or_delete_path() -> None:
+    names = [n.lower() for n in dir(repository) if not n.startswith("_")]
+    assert not [n for n in names if "update" in n or "delete" in n or "upsert" in n]
+
+
+def test_invalid_vocabulary_rejected_by_database(session: Session) -> None:
+    repository.insert(session, make_gap_verdict())
+    with pytest.raises(DBAPIError):
+        with session.begin_nested():
+            session.execute(text(
+                "INSERT INTO gap_verdicts (record_hash, run_id, producer, created_at, is_mock, "
+                "gap_id, as_of, status, invalid_at_source, assessment_ids, search_rounds, "
+                "rule_version) VALUES ('h', 'R', 'p@1', now(), true, 'G', '2026-12-01', "
+                "'RESOLVED', false, '[]', 0, '1')"))
+
+
+def test_record_without_run_id_is_refused(session: Session) -> None:
+    orphan = make_paper_record().model_copy(update={"run_id": None})
+    with pytest.raises(ProvenanceError):
+        repository.insert(session, orphan)
+
+
+def test_paper_record_round_trip_keeps_dates(session: Session) -> None:
+    paper = make_paper_record()
+    repository.insert(session, paper)
+    (loaded,) = repository.load(session, PaperRecord, paper_id=paper.paper_id)
+    assert loaded.published_date == paper.published_date

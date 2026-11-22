@@ -6,6 +6,12 @@ dist/
 wheels/
 *.egg-info
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Run folders and the LLM/quota cache (rebuildable, may be large)
+/runs/
+/.cache/
 
 # Virtual environments
 .venv

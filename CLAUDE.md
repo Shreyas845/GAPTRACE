@@ -5,6 +5,10 @@ word for word from `docs/PLAN.md` (sections 2.1, 2.3 and 5.2) because they are
 frozen agreements: changing any of them needs a new entry in `docs/DECISIONS.md`
 approved by Shreyas.
 
+## Working rules
+
+1. Before each phase, read docs/PLAN.md and every docs/PLAN_ADDENDUM_N.md. The highest-numbered addendum wins on any conflict.
+
 ## 2.1 Methodology safeguards (non-negotiable)
 
 1. No retrieved evidence never means OPEN.
@@ -66,27 +70,52 @@ $env:Path = "C:\Users\Shreyas\.local\bin;$env:Path"
 uv sync
 ```
 
-### Test
-
 ```powershell
-uv run pytest
-```
-
-### Run
-
-There is no `gaptrace run` command yet; it is a Phase 1 deliverable (see
-`docs/PLAN.md` section 9). For now, run the engine/contract modules you are
-working on directly, e.g.:
-
-```powershell
-uv run python -c "from contracts.ids import paper_id; print(paper_id(doi='10.1234/x'))"
+Copy-Item .env.example .env
 ```
 
 ### Database (Postgres + pgvector)
 
 ```powershell
 docker compose up -d
-docker compose exec db psql -U gaptrace -d gaptrace -c "CREATE EXTENSION IF NOT EXISTS vector;"
-docker compose exec db psql -U gaptrace -d gaptrace -c "SELECT extname FROM pg_extension WHERE extname = 'vector';"
+```
+
+```powershell
+uv run alembic upgrade head
+```
+
+```powershell
 docker compose down
+```
+
+### Test
+
+Tests marked `db` need the container running (`docker compose up -d`); they create and
+migrate their own `gaptrace_test` database. Without it they are skipped, with a reason.
+
+```powershell
+uv run pytest -q
+```
+
+```powershell
+uv run ruff check .
+```
+
+```powershell
+uv run mypy
+```
+
+### Run
+
+Phase 1 runs the whole workflow on mocks and writes `runs/<run_id>/`:
+
+```powershell
+uv run gaptrace run --idea-file tests/fixtures/idea_rag.txt --as-of 2026-12-01 --profile fast
+```
+
+Add `--no-db` to skip storing records in Postgres. To list a provider's model IDs for
+pinning in `.env`:
+
+```powershell
+uv run gaptrace list-models --provider groq
 ```

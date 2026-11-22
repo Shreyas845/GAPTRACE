@@ -1,0 +1,314 @@
+"""One table per contract in docs/PLAN.md section 4.1, plus `runs`.
+
+Column names equal contract field names so records round-trip without a mapping layer.
+"""
+
+from datetime import date, datetime
+from typing import Any
+
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import Boolean, Date, DateTime, Float, Integer, String, Text
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, mapped_column
+
+from contracts import (
+    BaseContract,
+    Chunk,
+    ClaimAssessment,
+    ClosureCondition,
+    ConditionAssessment,
+    Document,
+    EvidenceRecord,
+    FeasibilityProfile,
+    GapObject,
+    GapVerdict,
+    IdeaProfile,
+    PaperRecord,
+    PaperRole,
+    Report,
+    RetrievalHit,
+    RunContext,
+)
+from contracts.enums import (
+    Anticipation,
+    ConditionReview,
+    ConditionState,
+    EvidenceAdequacy,
+    EvidenceStrength,
+    EvidenceType,
+    GapAlignment,
+    GapOutcome,
+    GapStatus,
+    RetrievalChannel,
+)
+from contracts.enums import (
+    PaperRole as PaperRoleValue,
+)
+from core.config import get_settings
+from core.db.base import AppendOnlyMixin, Base, ProvenanceMixin, enum_check
+
+EMBEDDING_DIM = get_settings().embedding_dim
+
+
+def json_list() -> Mapped[list[Any]]:
+    return mapped_column(JSONB, nullable=False, default=list)
+
+
+class RunRow(Base):
+    """One row per workflow run (section 5.2 rule 11). Updated when the run finishes."""
+
+    __tablename__ = "runs"
+
+    run_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    profile: Mapped[str] = mapped_column(String(16), nullable=False)
+    as_of_date: Mapped[date] = mapped_column(Date, nullable=False)
+    corpus_snapshot_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    config_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    model_ids: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    prompt_versions: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    summary: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    is_mock: Mapped[bool] = mapped_column(Boolean, nullable=False)
+
+
+class RunContextRow(ProvenanceMixin, Base):
+    __tablename__ = "run_contexts"
+
+    run_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    as_of_date: Mapped[date] = mapped_column(Date, nullable=False)
+    corpus_snapshot_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    config_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
+class IdeaProfileRow(ProvenanceMixin, Base):
+    __tablename__ = "idea_profiles"
+
+    run_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    idea_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    constraints: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    claims: Mapped[list[Any]] = json_list()
+    target_problems: Mapped[list[Any]] = json_list()
+    domain_labels: Mapped[list[Any]] = json_list()
+    ambiguity_flags: Mapped[list[Any]] = json_list()
+
+
+class PaperRecordRow(ProvenanceMixin, Base):
+    __tablename__ = "paper_records"
+
+    paper_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    doi: Mapped[str | None] = mapped_column(String(256), index=True)
+    arxiv_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    openalex_id: Mapped[str | None] = mapped_column(String(64))
+    s2_id: Mapped[str | None] = mapped_column(String(64))
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    authors: Mapped[list[Any]] = json_list()
+    venue: Mapped[str | None] = mapped_column(Text)
+    first_version_date: Mapped[date | None] = mapped_column(Date)
+    published_date: Mapped[date | None] = mapped_column(Date)
+    date_source: Mapped[str | None] = mapped_column(String(64))
+    version_links: Mapped[list[Any]] = json_list()
+    retraction_status: Mapped[str | None] = mapped_column(String(64))
+    oa_pdf_url: Mapped[str | None] = mapped_column(Text)
+    license: Mapped[str | None] = mapped_column(String(128))
+
+
+class PaperRoleRow(ProvenanceMixin, Base):
+    __tablename__ = "paper_roles"
+    __table_args__ = (enum_check("role", PaperRoleValue),)
+
+    run_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    paper_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    role: Mapped[str] = mapped_column(String(32), primary_key=True)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class DocumentRow(ProvenanceMixin, Base):
+    __tablename__ = "documents"
+
+    document_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    paper_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    parser: Mapped[str] = mapped_column(String(64), nullable=False)
+    parser_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    has_full_text: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    parse_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    warnings: Mapped[list[Any]] = json_list()
+
+
+class ChunkRow(ProvenanceMixin, Base):
+    __tablename__ = "chunks"
+
+    chunk_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    document_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    paper_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    section: Mapped[str | None] = mapped_column(Text)
+    page_start: Mapped[int | None] = mapped_column(Integer)
+    page_end: Mapped[int | None] = mapped_column(Integer)
+    char_start: Mapped[int] = mapped_column(Integer, nullable=False)
+    char_end: Mapped[int] = mapped_column(Integer, nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    chunker_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    embedding: Mapped[Any | None] = mapped_column(Vector(EMBEDDING_DIM))
+
+
+class RetrievalHitRow(ProvenanceMixin, Base):
+    __tablename__ = "retrieval_hits"
+    __table_args__ = (enum_check("channel", RetrievalChannel),)
+
+    run_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    query_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    chunk_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    channel: Mapped[str] = mapped_column(String(16), primary_key=True)
+    paper_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    bm25: Mapped[float | None] = mapped_column(Float)
+    dense: Mapped[float | None] = mapped_column(Float)
+    rrf_rank: Mapped[int | None] = mapped_column(Integer)
+    rerank_score: Mapped[float | None] = mapped_column(Float)
+
+
+class EvidenceRecordRow(ProvenanceMixin, Base):
+    __tablename__ = "evidence_records"
+    __table_args__ = (enum_check("evidence_type", EvidenceType),)
+
+    evidence_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    paper_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    chunk_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    evidence_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    quote: Mapped[str] = mapped_column(Text, nullable=False)
+    char_start: Mapped[int] = mapped_column(Integer, nullable=False)
+    char_end: Mapped[int] = mapped_column(Integer, nullable=False)
+    quote_verified: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    abstract_only: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    rationale: Mapped[str | None] = mapped_column(Text)
+    extractor_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    confidence: Mapped[float] = mapped_column(Float, nullable=False)
+
+
+class GapObjectRow(ProvenanceMixin, Base):
+    __tablename__ = "gap_objects"
+
+    gap_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    statement: Mapped[str] = mapped_column(Text, nullable=False)
+    evidence_ids: Mapped[list[Any]] = json_list()
+    source_paper_ids: Mapped[list[Any]] = json_list()
+    t0: Mapped[date | None] = mapped_column(Date)
+    specificity_ok: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    corroboration_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    eligible: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    eligibility_reason: Mapped[str | None] = mapped_column(Text)
+    parent_gap_id: Mapped[str | None] = mapped_column(String(64))
+
+
+class ClosureConditionRow(ProvenanceMixin, Base):
+    __tablename__ = "closure_conditions"
+    __table_args__ = (enum_check("review_state", ConditionReview),)
+
+    condition_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    gap_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    scope: Mapped[str | None] = mapped_column(Text)
+    setting: Mapped[str | None] = mapped_column(Text)
+    metric: Mapped[str | None] = mapped_column(Text)
+    comparison: Mapped[str | None] = mapped_column(Text)
+    or_group: Mapped[str | None] = mapped_column(String(64))
+    required: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    review_state: Mapped[str] = mapped_column(String(16), nullable=False)
+    frozen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class ConditionAssessmentRow(AppendOnlyMixin, ProvenanceMixin, Base):
+    __tablename__ = "condition_assessments"
+    __table_args__ = (
+        enum_check("state", ConditionState),
+        enum_check("adequacy", EvidenceAdequacy),
+        enum_check("evidence_strength", EvidenceStrength),
+    )
+
+    condition_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    as_of: Mapped[date] = mapped_column(Date, nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    adequacy: Mapped[str] = mapped_column(String(16), nullable=False)
+    evidence_strength: Mapped[str] = mapped_column(String(16), nullable=False)
+    support_ids: Mapped[list[Any]] = json_list()
+    counter_ids: Mapped[list[Any]] = json_list()
+    nli_scores: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    reason_codes: Mapped[list[Any]] = json_list()
+    rule_version: Mapped[str] = mapped_column(String(32), nullable=False)
+
+
+class GapVerdictRow(AppendOnlyMixin, ProvenanceMixin, Base):
+    __tablename__ = "gap_verdicts"
+    __table_args__ = (enum_check("status", GapStatus),)
+
+    gap_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    as_of: Mapped[date] = mapped_column(Date, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    invalid_at_source: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    assessment_ids: Mapped[list[Any]] = json_list()
+    residual_gap_id: Mapped[str | None] = mapped_column(String(64))
+    search_rounds: Mapped[int] = mapped_column(Integer, nullable=False)
+    coverage_notes: Mapped[str | None] = mapped_column(Text)
+    rule_version: Mapped[str] = mapped_column(String(32), nullable=False)
+
+
+class ClaimAssessmentRow(AppendOnlyMixin, ProvenanceMixin, Base):
+    __tablename__ = "claim_assessments"
+    __table_args__ = (
+        enum_check("anticipation", Anticipation),
+        enum_check("gap_alignment", GapAlignment),
+        enum_check("gap_outcome", GapOutcome),
+    )
+
+    claim_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    anticipation: Mapped[str] = mapped_column(String(32), nullable=False)
+    anticipating_paper_ids: Mapped[list[Any]] = json_list()
+    gap_alignment: Mapped[str] = mapped_column(String(16), nullable=False)
+    aligned_condition_ids: Mapped[list[Any]] = json_list()
+    gap_outcome: Mapped[str] = mapped_column(String(32), nullable=False)
+    closest_work_ids: Mapped[list[Any]] = json_list()
+    search_scope: Mapped[str | None] = mapped_column(Text)
+
+
+class FeasibilityProfileRow(AppendOnlyMixin, ProvenanceMixin, Base):
+    __tablename__ = "feasibility_profiles"
+
+    claim_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    ratings: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    evidence_ids: Mapped[list[Any]] = json_list()
+
+
+class ReportRow(ProvenanceMixin, Base):
+    __tablename__ = "reports"
+
+    report_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    sections: Mapped[list[Any]] = json_list()
+    citation_checks: Mapped[list[Any]] = json_list()
+    wording_violations: Mapped[list[Any]] = json_list()
+    export_paths: Mapped[list[Any]] = json_list()
+
+
+CONTRACT_MODELS: dict[type[BaseContract], type[Base]] = {
+    RunContext: RunContextRow,
+    IdeaProfile: IdeaProfileRow,
+    PaperRecord: PaperRecordRow,
+    PaperRole: PaperRoleRow,
+    Document: DocumentRow,
+    Chunk: ChunkRow,
+    RetrievalHit: RetrievalHitRow,
+    EvidenceRecord: EvidenceRecordRow,
+    GapObject: GapObjectRow,
+    ClosureCondition: ClosureConditionRow,
+    ConditionAssessment: ConditionAssessmentRow,
+    GapVerdict: GapVerdictRow,
+    ClaimAssessment: ClaimAssessmentRow,
+    FeasibilityProfile: FeasibilityProfileRow,
+    Report: ReportRow,
+}
+
+APPEND_ONLY_TABLES = frozenset(
+    m.__tablename__ for m in CONTRACT_MODELS.values() if getattr(m, "__append_only__", False))

@@ -1,0 +1,79 @@
+{
+  "domain": "retrieval_augmented_llms",
+  "note": "Synthetic fixture papers for offline tests. These are NOT real publications: titles, authors, DOIs and text are invented, and every record built from them is marked is_mock=true.",
+  "papers": [
+    {
+      "key": "rag-src-1",
+      "doi": "10.0000/gaptrace-fixture.rag.001",
+      "arxiv_id": null,
+      "title": "Fixture paper: dense passage retrieval for long-context readers",
+      "authors": ["Fixture Author A", "Fixture Author B"],
+      "venue": "Fixture Workshop on Retrieval",
+      "published_date": "2021-06-01",
+      "role_hint": "GAP_SOURCE",
+      "cites": [],
+      "sections": [
+        {"name": "Abstract", "text": "We pair a dense passage retriever with a long-context reader for open-domain question answering. The reader sees the top twenty passages for each question."},
+        {"name": "Limitations", "text": "Our reader processes all retrieved passages at full length, so inference cost grows linearly with the number of passages. We leave passage compression before reading to future work."}
+      ]
+    },
+    {
+      "key": "rag-src-2",
+      "doi": "10.0000/gaptrace-fixture.rag.002",
+      "arxiv_id": null,
+      "title": "Fixture paper: a retriever trained on English questions",
+      "authors": ["Fixture Author C"],
+      "venue": "Fixture Conference on Language Models",
+      "published_date": "2022-03-15",
+      "role_hint": "GAP_SOURCE",
+      "cites": [],
+      "sections": [
+        {"name": "Abstract", "text": "We train a bi-encoder retriever on English question and passage pairs and report recall on English benchmarks."},
+        {"name": "Future Work", "text": "The retriever was trained only on English queries, and its behaviour on low-resource languages such as Kannada and Swahili remains untested."}
+      ]
+    },
+    {
+      "key": "rag-comp-1",
+      "doi": "10.0000/gaptrace-fixture.rag.003",
+      "arxiv_id": null,
+      "title": "Fixture paper: summarising retrieved passages before reading",
+      "authors": ["Fixture Author D"],
+      "venue": "Fixture Workshop on Efficient NLP",
+      "published_date": "2023-02-01",
+      "role_hint": "COMPETITOR",
+      "cites": ["rag-src-1"],
+      "sections": [
+        {"name": "Abstract", "text": "We compress retrieved passages into short summaries before the reader sees them. This method lowers the number of tokens the reader processes."}
+      ]
+    },
+    {
+      "key": "rag-close-1",
+      "doi": "10.0000/gaptrace-fixture.rag.004",
+      "arxiv_id": null,
+      "title": "Fixture paper: token-budgeted readers for retrieval-augmented QA",
+      "authors": ["Fixture Author E", "Fixture Author F"],
+      "venue": "Fixture Conference on Language Models",
+      "published_date": "2023-09-10",
+      "role_hint": "CLOSURE_CANDIDATE",
+      "cites": ["rag-src-1"],
+      "sections": [
+        {"name": "Abstract", "text": "We study readers that operate under a fixed token budget for retrieved passages."},
+        {"name": "Results", "text": "We show that compressing each retrieved passage to a quarter of its tokens reduces reader inference cost by 61 percent. Exact-match accuracy stays within one point of the uncompressed reader."}
+      ]
+    },
+    {
+      "key": "rag-close-late",
+      "doi": "10.0000/gaptrace-fixture.rag.005",
+      "arxiv_id": null,
+      "title": "Fixture paper: multilingual retrieval for low-resource languages",
+      "authors": ["Fixture Author G"],
+      "venue": "Fixture Conference on Language Models",
+      "published_date": "2026-12-20",
+      "role_hint": "CLOSURE_CANDIDATE",
+      "cites": ["rag-src-2"],
+      "sections": [
+        {"name": "Results", "text": "We show that a retriever trained on English and translated queries improves recall on Kannada and Swahili questions by 14 points."}
+      ]
+    }
+  ]
+}

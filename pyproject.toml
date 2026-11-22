@@ -5,12 +5,31 @@ description = "GapTrace: gap verification and idea assessment over a literature 
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "pydantic>=2.9",
+    "pydantic-settings>=2.6",
     "python-ulid>=2.2",
+    "sqlalchemy>=2.0.36",
+    "alembic>=1.14",
+    "psycopg[binary]>=3.2",
+    "pgvector>=0.3.6",
+    "httpx>=0.28",
+    "langgraph>=0.2.60",
+    "typer>=0.15",
 ]
+
+[project.optional-dependencies]
+ml = [
+    "sentence-transformers>=3.3",
+    "torch>=2.5",
+]
+
+[project.scripts]
+gaptrace = "orchestration.cli:app"
 
 [dependency-groups]
 dev = [
     "pytest>=8.3",
+    "ruff>=0.8",
+    "mypy>=1.13",
 ]
 
 [build-system]
@@ -30,3 +49,31 @@ packages = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "db: needs the Postgres container from docker-compose.yml (docker compose up -d)",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["reference", "web"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.ruff.lint.per-file-ignores]
+# contracts/ is frozen at schema 1.0 (PLAN 5.1); style-only findings wait for a version bump.
+"contracts/*" = ["I001", "UP042"]
+"core/migrations/versions/*" = ["E501"]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["contracts", "core", "adapters", "engines", "orchestration", "api", "eval", "tests"]
+plugins = ["pydantic.mypy"]
+check_untyped_defs = true
+warn_unused_ignores = true
+exclude = ["^reference/", "^web/"]
+
+[[tool.mypy.overrides]]
+module = ["sentence_transformers.*", "torch.*", "pgvector.*"]
+ignore_missing_imports = true

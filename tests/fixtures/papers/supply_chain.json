@@ -1,0 +1,64 @@
+{
+  "domain": "supply_chain_ml",
+  "note": "Synthetic fixture papers for offline tests. These are NOT real publications: titles, authors, DOIs and text are invented, and every record built from them is marked is_mock=true.",
+  "papers": [
+    {
+      "key": "sc-src-1",
+      "doi": "10.0000/gaptrace-fixture.sc.001",
+      "arxiv_id": null,
+      "title": "Fixture paper: gradient boosting for retail demand forecasting",
+      "authors": ["Fixture Author H"],
+      "venue": "Fixture Workshop on Operations Analytics",
+      "published_date": "2020-08-01",
+      "role_hint": "GAP_SOURCE",
+      "cites": [],
+      "sections": [
+        {"name": "Abstract", "text": "We forecast daily product demand for a grocery retailer with gradient boosted trees."},
+        {"name": "Limitations", "text": "The forecasting model was evaluated only on a single grocery retailer. Its accuracy under promotion-driven demand spikes was not measured, which is a limitation of this study."}
+      ]
+    },
+    {
+      "key": "sc-src-2",
+      "doi": "10.0000/gaptrace-fixture.sc.002",
+      "arxiv_id": null,
+      "title": "Fixture paper: a reinforcement learning inventory policy",
+      "authors": ["Fixture Author I", "Fixture Author J"],
+      "venue": "Fixture Conference on Supply Chain Learning",
+      "published_date": "2022-01-20",
+      "role_hint": "GAP_SOURCE",
+      "cites": [],
+      "sections": [
+        {"name": "Abstract", "text": "We learn a reorder policy for a single warehouse with reinforcement learning."},
+        {"name": "Future Work", "text": "The inventory policy assumes fixed supplier lead times, and handling stochastic lead times and supplier disruptions remains future work."}
+      ]
+    },
+    {
+      "key": "sc-comp-1",
+      "doi": "10.0000/gaptrace-fixture.sc.003",
+      "arxiv_id": null,
+      "title": "Fixture paper: price and promotion features for sales forecasting",
+      "authors": ["Fixture Author K"],
+      "venue": "Fixture Workshop on Operations Analytics",
+      "published_date": "2021-11-02",
+      "role_hint": "COMPETITOR",
+      "cites": [],
+      "sections": [
+        {"name": "Abstract", "text": "We add price changes and promotion calendars as features to a sales forecasting model for several stores."}
+      ]
+    },
+    {
+      "key": "sc-close-1",
+      "doi": "10.0000/gaptrace-fixture.sc.004",
+      "arxiv_id": null,
+      "title": "Fixture paper: promotion-aware forecasting across retailers",
+      "authors": ["Fixture Author L"],
+      "venue": "Fixture Conference on Supply Chain Learning",
+      "published_date": "2023-05-05",
+      "role_hint": "CLOSURE_CANDIDATE",
+      "cites": ["sc-src-1"],
+      "sections": [
+        {"name": "Results", "text": "We show that a promotion-aware forecasting model reduces error during demand spikes by 18 percent across four retailers."}
+      ]
+    }
+  ]
+}
