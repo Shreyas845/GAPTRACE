@@ -21,6 +21,8 @@ EXPECTED_TABLES = {
     "documents", "chunks", "retrieval_hits", "evidence_records", "gap_objects",
     "closure_conditions", "condition_assessments", "gap_verdicts", "claim_assessments",
     "feasibility_profiles", "reports",
+    "document_texts", "paper_metadata", "pdf_acquisitions", "citation_edges", "snapshots",
+    "snapshot_papers",
 }
 
 
@@ -39,6 +41,26 @@ def test_migration_creates_every_table_and_vector_column(engine: Engine) -> None
             "WHERE attrelid = 'chunks'::regclass AND attname = 'embedding'"))
     assert ext == "vector"
     assert col == "vector(768)"
+
+
+def test_chunk_embeddings_have_an_hnsw_cosine_index(engine: Engine) -> None:
+    with engine.connect() as conn:
+        definition = conn.scalar(text(
+            "SELECT indexdef FROM pg_indexes WHERE indexname = 'ix_chunks_embedding_hnsw'"))
+    assert definition is not None
+    assert "USING hnsw" in definition and "vector_cosine_ops" in definition
+
+
+def test_canonical_text_is_immutable(session: Session) -> None:
+    session.execute(text(
+        "INSERT INTO document_texts (document_id, text, char_count, page_count, spans, parser, "
+        f"parser_version, run_id, producer, created_at, is_mock) VALUES ('D-immutable', 'abc', "
+        f"3, 1, '[]', 'p', '1', '{RUN_ID}', 'e2_corpus@0.2.0', now(), true)"))
+    for statement in ("UPDATE document_texts SET text = 'xyz' WHERE document_id = 'D-immutable'",
+                      "DELETE FROM document_texts WHERE document_id = 'D-immutable'"):
+        with pytest.raises(DBAPIError, match="append-only"):
+            with session.begin_nested():
+                session.execute(text(statement))
 
 
 def test_migration_matches_models(engine: Engine) -> None:

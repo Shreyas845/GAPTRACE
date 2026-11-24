@@ -1,0 +1,19 @@
+# Domains and seed queries (docs/PLAN_ADDENDUM_2.md B1). Edit queries here, not in code.
+# Discovery runs one slice per publication year from discovery_start_year to the snapshot date.
+domains:
+  scm:
+    label: AI and ML methods in supply chain management
+    queries:
+      - demand forecasting machine learning supply chain
+      - inventory optimization reinforcement learning
+      - vehicle routing deep learning logistics
+      - supplier risk prediction machine learning
+      - supply chain disruption prediction
+  nlp:
+    label: Retrieval-augmented and efficient language models
+    queries:
+      - retrieval-augmented language model
+      - retrieval-augmented generation
+      - efficient transformer long context language model
+      - language model calibration
+      - internet-augmented language model

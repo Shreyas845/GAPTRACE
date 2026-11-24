@@ -16,7 +16,7 @@ from core.db import make_engine, repository
 from core.logging import configure_logging, get_logger, log_event, run_context
 from core.provenance import producer_name, stamp, utc_now
 from engines import e1_idea
-from orchestration.deps import build_mock_deps
+from orchestration.deps import build_mock_deps, build_snapshot_deps
 from orchestration.graph import build_graph, latest_verdicts
 
 ORCHESTRATOR = "orchestrator"
@@ -70,6 +70,7 @@ def store_run(database_url: str, records: list[BaseContract], summary: dict[str,
 
 def run_pipeline(*, idea_text: str, as_of: date, profile: str, runs_dir: Path | None = None,
                  mock_corpus_dir: Path | None = None, store_db: bool = True,
+                 snapshot_id: str | None = None,
                  settings: Settings | None = None) -> RunOutcome:
     settings = settings or get_settings()
     depth = PROFILES[profile]
@@ -78,11 +79,12 @@ def run_pipeline(*, idea_text: str, as_of: date, profile: str, runs_dir: Path | 
     run_dir.mkdir(parents=True, exist_ok=True)
     configure_logging(settings.log_level, log_file=run_dir / "run.log.jsonl", console=False,
                       secrets=settings.all_secrets())
-    deps = build_mock_deps(settings, depth, mock_corpus_dir or settings.mock_corpus_dir)
+    deps = (build_snapshot_deps(settings, depth, snapshot_id) if snapshot_id
+            else build_mock_deps(settings, depth, mock_corpus_dir or settings.mock_corpus_dir))
     started_at = utc_now()
 
     with run_context(run_id):
-        run = RunContext(as_of_date=as_of, corpus_snapshot_id=deps.scholarly.snapshot_id(),
+        run = RunContext(as_of_date=as_of, corpus_snapshot_id=deps.retriever.snapshot_id,
                          config_hash=config_hash(settings),
                          **stamp(run_id=run_id, is_mock=deps.is_mock,
                                  producer=producer_name(ORCHESTRATOR, ORCHESTRATOR_VERSION)))

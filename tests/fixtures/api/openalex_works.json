@@ -1,0 +1,85 @@
+{
+  "_synthetic": "Hand-written synthetic fixture in the shape of OpenAlex /works results. Not a real API response; every title, author, DOI and arXiv ID is invented.",
+  "results": [
+    {
+      "id": "https://openalex.org/W9000000001",
+      "doi": "https://doi.org/10.48550/arXiv.2005.00001",
+      "title": "Fixture study of retrieval-augmented readers",
+      "display_name": "Fixture study of retrieval-augmented readers",
+      "publication_year": 2020,
+      "publication_date": "2020-05-04",
+      "type": "preprint",
+      "ids": {"openalex": "https://openalex.org/W9000000001", "doi": "https://doi.org/10.48550/arXiv.2005.00001"},
+      "authorships": [{"author": {"display_name": "Ada Fixture"}}, {"author": {"display_name": "Bo Testcase"}}],
+      "primary_location": {"is_oa": true, "landing_page_url": "https://arxiv.org/abs/2005.00001", "pdf_url": "https://arxiv.org/pdf/2005.00001", "license": "cc-by", "version": "submittedVersion", "source": {"display_name": "arXiv (Cornell University)", "type": "repository"}},
+      "locations": [
+        {"is_oa": true, "landing_page_url": "https://arxiv.org/abs/2005.00001", "pdf_url": "https://arxiv.org/pdf/2005.00001", "license": "cc-by", "version": "submittedVersion", "source": {"display_name": "arXiv (Cornell University)", "type": "repository"}}
+      ],
+      "best_oa_location": {"is_oa": true, "landing_page_url": "https://arxiv.org/abs/2005.00001", "pdf_url": "https://arxiv.org/pdf/2005.00001", "license": "cc-by", "version": "submittedVersion", "source": {"display_name": "arXiv (Cornell University)", "type": "repository"}},
+      "open_access": {"is_oa": true, "oa_status": "green", "oa_url": "https://arxiv.org/pdf/2005.00001"},
+      "is_retracted": false,
+      "cited_by_count": 12,
+      "abstract_inverted_index": {"We": [0], "study": [1], "readers": [2, 6], "for": [3], "retrieved": [4], "passages": [5], "too.": [7]}
+    },
+    {
+      "id": "https://openalex.org/W9000000002",
+      "doi": "https://doi.org/10.0000/FIXTURE.Journal.002",
+      "title": "Fixture compression of retrieved passages",
+      "display_name": "Fixture compression of retrieved passages",
+      "publication_year": 2021,
+      "publication_date": "2021-03-15",
+      "type": "article",
+      "ids": {"openalex": "https://openalex.org/W9000000002", "doi": "https://doi.org/10.0000/FIXTURE.Journal.002"},
+      "authorships": [{"author": {"display_name": "Cy Placeholder"}}, {"author": {"display_name": "Di Sample"}}],
+      "primary_location": {"is_oa": true, "landing_page_url": "https://publisher.example.org/fixture-002", "pdf_url": "https://publisher.example.org/fixture-002.pdf", "license": "cc-by", "version": "publishedVersion", "source": {"display_name": "Fixture Journal of Retrieval", "type": "journal"}},
+      "locations": [
+        {"is_oa": true, "landing_page_url": "https://publisher.example.org/fixture-002", "pdf_url": "https://publisher.example.org/fixture-002.pdf", "license": "cc-by", "version": "publishedVersion", "source": {"display_name": "Fixture Journal of Retrieval", "type": "journal"}}
+      ],
+      "best_oa_location": {"is_oa": true, "landing_page_url": "https://publisher.example.org/fixture-002", "pdf_url": "https://publisher.example.org/fixture-002.pdf", "license": "cc-by", "version": "publishedVersion", "source": {"display_name": "Fixture Journal of Retrieval", "type": "journal"}},
+      "open_access": {"is_oa": true, "oa_status": "gold", "oa_url": "https://publisher.example.org/fixture-002.pdf"},
+      "is_retracted": false,
+      "cited_by_count": 3,
+      "abstract_inverted_index": {"Compressing": [0], "passages": [1], "saves": [2], "tokens.": [3]}
+    },
+    {
+      "id": "https://openalex.org/W9000000003",
+      "doi": "https://doi.org/10.0000/fixture.journal.003",
+      "title": "Fixture closed-access transformer efficiency study",
+      "display_name": "Fixture closed-access transformer efficiency study",
+      "publication_year": 2021,
+      "publication_date": "2021-06-01",
+      "type": "article",
+      "ids": {"openalex": "https://openalex.org/W9000000003", "doi": "https://doi.org/10.0000/fixture.journal.003"},
+      "authorships": [{"author": {"display_name": "Ed Mockingbird"}}],
+      "primary_location": {"is_oa": false, "landing_page_url": "https://publisher.example.org/fixture-003", "pdf_url": "https://publisher.example.org/fixture-003.pdf", "license": null, "version": "publishedVersion", "source": {"display_name": "Fixture Journal of Retrieval", "type": "journal"}},
+      "locations": [
+        {"is_oa": false, "landing_page_url": "https://publisher.example.org/fixture-003", "pdf_url": "https://publisher.example.org/fixture-003.pdf", "license": null, "version": "publishedVersion", "source": {"display_name": "Fixture Journal of Retrieval", "type": "journal"}}
+      ],
+      "best_oa_location": null,
+      "open_access": {"is_oa": false, "oa_status": "closed", "oa_url": null},
+      "is_retracted": true,
+      "cited_by_count": 0,
+      "abstract_inverted_index": null
+    },
+    {
+      "id": "https://openalex.org/W9000000004",
+      "doi": "https://doi.org/10.48550/arxiv.2109.00004",
+      "title": "Fixture retrieval augmented generation with long contexts",
+      "display_name": "Fixture retrieval augmented generation with long contexts",
+      "publication_year": 2021,
+      "publication_date": "2021-09-20",
+      "type": "preprint",
+      "ids": {"openalex": "https://openalex.org/W9000000004", "doi": "https://doi.org/10.48550/arxiv.2109.00004"},
+      "authorships": [{"author": {"display_name": "Fi Dummy"}}],
+      "primary_location": {"is_oa": true, "landing_page_url": "https://arxiv.org/abs/2109.00004v2", "pdf_url": null, "license": null, "version": "submittedVersion", "source": {"display_name": "arXiv (Cornell University)", "type": "repository"}},
+      "locations": [
+        {"is_oa": true, "landing_page_url": "https://arxiv.org/abs/2109.00004v2", "pdf_url": null, "license": null, "version": "submittedVersion", "source": {"display_name": "arXiv (Cornell University)", "type": "repository"}}
+      ],
+      "best_oa_location": {"is_oa": true, "landing_page_url": "https://arxiv.org/abs/2109.00004v2", "pdf_url": null, "license": null, "version": "submittedVersion", "source": {"display_name": "arXiv (Cornell University)", "type": "repository"}},
+      "open_access": {"is_oa": true, "oa_status": "green", "oa_url": "https://arxiv.org/abs/2109.00004v2"},
+      "is_retracted": false,
+      "cited_by_count": 1,
+      "abstract_inverted_index": {"Long": [0], "contexts": [1], "help": [2], "generation.": [3]}
+    }
+  ]
+}

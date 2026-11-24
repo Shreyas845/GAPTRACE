@@ -66,8 +66,10 @@ $env:Path = "C:\Users\Shreyas\.local\bin;$env:Path"
 
 ### Set up
 
+The `ml` extra installs PyTorch (CUDA 12.8 wheels) and sentence-transformers for the GPU:
+
 ```powershell
-uv sync
+uv sync --extra ml
 ```
 
 ```powershell
@@ -97,6 +99,16 @@ migrate their own `gaptrace_test` database. Without it they are skipped, with a 
 uv run pytest -q
 ```
 
+Opt-in tests that use the real APIs or the GPU (excluded by default):
+
+```powershell
+uv run pytest -q -m live
+```
+
+```powershell
+uv run pytest -q -m gpu
+```
+
 ```powershell
 uv run ruff check .
 ```
@@ -113,9 +125,35 @@ Phase 1 runs the whole workflow on mocks and writes `runs/<run_id>/`:
 uv run gaptrace run --idea-file tests/fixtures/idea_rag.txt --as-of 2026-12-01 --profile fast
 ```
 
-Add `--no-db` to skip storing records in Postgres. To list a provider's model IDs for
-pinning in `.env`:
+Add `--no-db` to skip storing records in Postgres, or `--snapshot` with a snapshot ID to
+retrieve from a built corpus. To list a provider's model IDs for pinning in `.env`:
 
 ```powershell
 uv run gaptrace list-models --provider groq
+```
+
+### Corpus and retrieval (Phase 2)
+
+```powershell
+uv run gaptrace smoke-scholarly
+```
+
+```powershell
+uv run gaptrace gpu-check --chunks 1000 --domain nlp
+```
+
+```powershell
+uv run gaptrace build-corpus --domain nlp --snapshot-as-of 2026-12-01 --profile fast --limit 60
+```
+
+```powershell
+uv run gaptrace search --domain nlp --query "retrieval-augmented generation" --top 10
+```
+
+```powershell
+uv run gaptrace verify-offsets --domain nlp --sample 20
+```
+
+```powershell
+uv run gaptrace eval-retrieval
 ```

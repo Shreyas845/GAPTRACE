@@ -20,7 +20,8 @@ wheels/
 .env
 
 # Data: only data/gold/dev is tracked; everything else is rebuildable or kept out of the repo
-data/snapshots/
+data/snapshots/*
+!data/snapshots/domains.yaml
 data/pdfs/
 data/gold/test/
 

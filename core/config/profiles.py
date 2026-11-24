@@ -22,6 +22,9 @@ class DepthProfile(BaseModel):
     second_opinion: bool
     extraction_temperature: float
     extra_call_priority: tuple[str, ...]
+    retrieval_candidates: int
+    rerank_top_k: int
+    return_top_k: int
 
 
 _EXTRA_CALL_PRIORITY = (
@@ -45,6 +48,9 @@ PROFILES: dict[str, DepthProfile] = {
         second_opinion=False,
         extraction_temperature=0.0,
         extra_call_priority=_EXTRA_CALL_PRIORITY,
+        retrieval_candidates=200,
+        rerank_top_k=50,
+        return_top_k=20,
     ),
     "full": DepthProfile(
         name="full",
@@ -59,5 +65,8 @@ PROFILES: dict[str, DepthProfile] = {
         second_opinion=True,
         extraction_temperature=0.0,
         extra_call_priority=_EXTRA_CALL_PRIORITY,
+        retrieval_candidates=300,
+        rerank_top_k=100,
+        return_top_k=30,
     ),
 }

@@ -1,0 +1,36 @@
+{
+  "_synthetic": "Hand-written synthetic fixture in the shape of Semantic Scholar /paper/{id}/citations (newest first). Not a real API response; every title, author and ID is invented.",
+  "offset": 0,
+  "data": [
+    {
+      "contexts": ["Unlike [3], our fixture reader compresses passages before reading."],
+      "intents": ["methodology"],
+      "isInfluential": true,
+      "citingPaper": {"paperId": "s2-c3", "externalIds": {"DOI": "10.0000/fixture.citer.003"}, "title": "Fixture citer with a future date", "year": 2031, "publicationDate": "2031-01-01", "venue": "Fixture Venue", "authors": [{"authorId": "c3", "name": "Gil Future"}]}
+    },
+    {
+      "contexts": [],
+      "intents": [],
+      "isInfluential": false,
+      "citingPaper": {"paperId": "s2-c2", "externalIds": {"ArXiv": "2108.00022"}, "title": "Fixture citer without contexts", "year": 2021, "publicationDate": "2021-08-01", "venue": "arXiv.org", "authors": [{"authorId": "c2", "name": "Hal Nocontext"}]}
+    },
+    {
+      "contexts": ["We build on the reader of [7].", "Results of [7] show readers scale with passages."],
+      "intents": ["background", "result"],
+      "isInfluential": false,
+      "citingPaper": {"paperId": "s2-c1", "externalIds": {"DOI": "10.0000/fixture.citer.001"}, "title": "Fixture citer with contexts", "year": 2021, "publicationDate": "2021-02-01", "venue": "Fixture Venue", "authors": [{"authorId": "c1", "name": "Ivy Context"}]}
+    },
+    {
+      "contexts": ["See [2] for readers."],
+      "intents": ["background"],
+      "isInfluential": false,
+      "citingPaper": {"paperId": "s2-c4", "externalIds": {"DOI": "10.0000/fixture.citer.004"}, "title": "Fixture citer dated before the cited paper", "year": 2019, "publicationDate": "2019-01-01", "venue": "Fixture Venue", "authors": [{"authorId": "c4", "name": "Jo Early"}]}
+    },
+    {
+      "contexts": ["As in [5], readers matter."],
+      "intents": [],
+      "isInfluential": false,
+      "citingPaper": {"paperId": "s2-c5", "externalIds": {"DOI": "10.0000/fixture.citer.005"}, "title": "Fixture citer with year only", "year": 2021, "publicationDate": null, "venue": "Fixture Venue", "authors": [{"authorId": "c5", "name": "Kai Yearonly"}]}
+    }
+  ]
+}

@@ -57,16 +57,12 @@ def build_graph(deps: EngineDeps) -> Any:
         return {"idea": idea, "records": [idea]}
 
     def discover_node(state: RunState) -> dict[str, Any]:
-        found = e2_corpus.discover(ctx(state), state["idea"], deps.scholarly, deps.embedder,
-                                   deps.reranker)
+        found = e2_corpus.discover(ctx(state), state["idea"], deps.retriever)
         return {
-            "sources": dict(found.sources), "papers": {p.paper_id: p for p in found.papers},
-            "roles": found.roles, "documents": {d.document_id: d for d in found.documents},
-            "chunks": {c.chunk_id: c for c in found.chunks}, "hits": found.hits,
-            "evidence": {}, "extracted": set(), "query_conditions": {}, "assessments": [],
-            "verdicts": [],
-            "records": [*found.papers, *found.roles, *found.documents, *found.chunks,
-                        *found.hits],
+            "papers": found.papers, "roles": found.roles, "documents": found.documents,
+            "chunks": found.chunks, "hits": found.hits, "evidence": {}, "extracted": set(),
+            "query_conditions": {}, "assessments": [], "verdicts": [],
+            "records": found.created,
         }
 
     def extract_node(state: RunState) -> dict[str, Any]:
@@ -91,20 +87,17 @@ def build_graph(deps: EngineDeps) -> Any:
         idea = state["idea"]
         found = e2_corpus.retrieve_closure_candidates(
             ctx(state), round_, gaps, [c for c in state["conditions"] if c.gap_id in gap_ids],
-            state["sources"], state["chunks"].values(), state["roles"],
-            idea.domain_labels[0].label if idea.domain_labels else None,
-            deps.scholarly, deps.embedder, deps.reranker)
+            state["roles"], idea.domain_labels[0].label if idea.domain_labels else None,
+            deps.retriever)
         return {
             "closure_round": round_,
-            "sources": {**state["sources"], **found.sources},
-            "papers": {**state["papers"], **{p.paper_id: p for p in found.papers}},
+            "papers": {**state["papers"], **found.papers},
             "roles": [*state["roles"], *found.roles],
-            "documents": {**state["documents"], **{d.document_id: d for d in found.documents}},
-            "chunks": {**state["chunks"], **{c.chunk_id: c for c in found.chunks}},
+            "documents": {**state["documents"], **found.documents},
+            "chunks": {**state["chunks"], **found.chunks},
             "hits": [*state["hits"], *found.hits],
             "query_conditions": {**state["query_conditions"], **found.query_conditions},
-            "records": [*found.papers, *found.roles, *found.documents, *found.chunks,
-                        *found.hits],
+            "records": found.created,
         }
 
     def verify_node(state: RunState) -> dict[str, Any]:

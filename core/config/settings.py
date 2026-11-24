@@ -11,6 +11,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import make_url
 
 from core.config.profiles import PROFILES, DepthProfile, ProfileName
 
@@ -88,6 +89,37 @@ class Settings(BaseSettings):
     google_ai_studio_daily_tokens: int | None = None
     openrouter_daily_tokens: int | None = None
 
+    # Scholarly APIs (Addendum 2 B4). Contact emails are only sent when set here.
+    openalex_api_key: SecretStr = Field(default=SecretStr(""), validation_alias="OPENALEX_API_KEY")
+    openalex_contact_email: str = Field(default="", validation_alias="OPENALEX_CONTACT_EMAIL")
+    semantic_scholar_api_key: SecretStr = Field(default=SecretStr(""),
+                                                validation_alias="SEMANTIC_SCHOLAR_API_KEY")
+    crossref_contact_email: str = Field(default="", validation_alias="CROSSREF_CONTACT_EMAIL")
+    openalex_base_url: str = "https://api.openalex.org"
+    semantic_scholar_base_url: str = "https://api.semanticscholar.org/graph/v1"
+    crossref_base_url: str = "https://api.crossref.org"
+    http_timeout_seconds: float = 30.0
+    http_max_retries: int = 5
+    http_backoff_seconds: float = 2.0
+    arxiv_min_interval_seconds: float = 3.0
+    semantic_scholar_min_interval_seconds: float = 1.1
+
+    # Corpus build (Addendum 2 B1-B5)
+    domains_file: Path = Path("data/snapshots/domains.yaml")
+    snapshots_dir: Path = Path("data/snapshots")
+    pdfs_dir: Path = Path("data/pdfs")
+    gold_dev_dir: Path = Path("data/gold/dev")
+    discovery_start_year: int = 2018
+    relevance_min_score: float = 0.45
+    oa_share_warn_threshold: float = 0.5
+    citations_max_per_paper: int = 1000
+    min_chars_per_page: int = 500
+    chunk_max_tokens: int = 450
+    chunk_overlap_tokens: int = 50
+    embed_batch_size: int = 64
+    embedder_query_instruction: str = "Represent this sentence for searching relevant passages: "
+    targeted_min_rerank_score: float = 0.0
+
     @property
     def depth(self) -> DepthProfile:
         return PROFILES[self.profile]
@@ -109,20 +141,33 @@ class Settings(BaseSettings):
         )
 
     def all_secrets(self) -> list[str]:
-        return [k.get_secret_value() for n in PROVIDER_NAMES
-                for k in self.provider_config(n).keys]
+        secrets = [k.get_secret_value() for n in PROVIDER_NAMES
+                   for k in self.provider_config(n).keys]
+        scholarly = [self.openalex_api_key, self.semantic_scholar_api_key]
+        return secrets + [s.get_secret_value() for s in scholarly if s.get_secret_value()]
 
     def public_dict(self) -> dict[str, Any]:
         """Settings without secrets: key values are replaced by their count."""
         data = self.model_dump(mode="json")
+        data["database_url"] = make_url(self.database_url).render_as_string(hide_password=True)
         for name in PROVIDER_NAMES:
             data.pop(f"{name}_api_key", None)
             data[f"{name}_key_count"] = len(self.provider_config(name).keys)
+        for name in ("openalex_api_key", "semantic_scholar_api_key"):
+            data[name] = "set" if getattr(self, name).get_secret_value() else "not set"
+        for name in ("openalex_contact_email", "crossref_contact_email"):
+            data[name] = "set" if getattr(self, name) else "not set"
         return data
 
 
+DEPLOYMENT_ONLY = frozenset({"database_url", "runs_dir", "cache_dir", "log_level", "snapshots_dir",
+                             "pdfs_dir", "mock_corpus_dir", "domains_file", "gold_dev_dir"})
+
+
 def config_hash(settings: Settings) -> str:
-    canonical = json.dumps(settings.public_dict(), sort_keys=True, separators=(",", ":"))
+    """Hash of the settings that can change results; where things are stored does not."""
+    data = {k: v for k, v in settings.public_dict().items() if k not in DEPLOYMENT_ONLY}
+    canonical = json.dumps(data, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 

@@ -3,7 +3,6 @@
 import operator
 from typing import Annotated, Any, TypedDict
 
-from adapters.scholarly import ScholarlyPaper
 from contracts import (
     BaseContract,
     Chunk,
@@ -28,7 +27,6 @@ class RunState(TypedDict, total=False):
     run: RunContext
     idea_text: str
     idea: IdeaProfile
-    sources: dict[str, ScholarlyPaper]
     papers: dict[str, PaperRecord]
     roles: list[PaperRole]
     documents: dict[str, Document]

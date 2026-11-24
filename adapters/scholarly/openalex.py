@@ -1,0 +1,132 @@
+"""OpenAlex client (B4): contact email in the polite pool when configured, a key only when
+configured, cursor pagination, raw records kept on each paper."""
+
+from __future__ import annotations
+
+from datetime import date
+from typing import Any
+
+from adapters.http_client import CachedHttp, HttpError
+from adapters.scholarly import VERSION_TYPES, OALocation, ScholarlyPaper
+from adapters.scholarly.ids import arxiv_doi, extract_arxiv_id, normalize_doi
+
+BASE_URL = "https://api.openalex.org"
+SELECT = ("id,doi,title,display_name,publication_year,publication_date,type,ids,authorships,"
+          "primary_location,locations,best_oa_location,open_access,is_retracted,cited_by_count,"
+          "abstract_inverted_index")
+MAX_PER_PAGE = 200
+
+
+def _short_id(value: str | None) -> str | None:
+    return value.rsplit("/", 1)[-1] if value else None
+
+
+def _abstract(index: dict[str, list[int]] | None) -> str | None:
+    if not index:
+        return None
+    positions = sorted((pos, word) for word, poss in index.items() for pos in poss)
+    return " ".join(word for _, word in positions)
+
+
+def _location(raw: dict[str, Any] | None) -> OALocation | None:
+    if not raw:
+        return None
+    source = raw.get("source") or {}
+    return OALocation(landing_url=raw.get("landing_page_url"), pdf_url=raw.get("pdf_url"),
+                      license=raw.get("license"),
+                      version_type=VERSION_TYPES.get(raw.get("version") or ""),
+                      source_name=source.get("display_name"), source_type=source.get("type"))
+
+
+def parse_work(work: dict[str, Any]) -> ScholarlyPaper:
+    doi = normalize_doi(work.get("doi"))
+    locations = [work.get("best_oa_location"), *(work.get("locations") or [])]
+    arxiv = extract_arxiv_id(doi) if doi and doi.startswith("10.48550/") else None
+    for loc in locations:
+        if loc and not arxiv:
+            arxiv = (extract_arxiv_id(loc.get("landing_page_url"))
+                     or extract_arxiv_id(loc.get("pdf_url")))
+    oa: list[OALocation] = []
+    seen: set[tuple[str | None, str | None]] = set()
+    for loc in locations:
+        parsed = _location(loc) if loc and loc.get("is_oa") else None
+        if parsed and (parsed.landing_url, parsed.pdf_url) not in seen:
+            seen.add((parsed.landing_url, parsed.pdf_url))
+            oa.append(parsed)
+    primary = work.get("primary_location") or {}
+    source_type = (primary.get("source") or {}).get("type")
+    preprint = work.get("type") == "preprint" or (
+        source_type == "repository" and primary.get("version") == "submittedVersion")
+    published = work.get("publication_date")
+    openalex_id = _short_id(work.get("id"))
+    best = oa[0] if oa else None
+    return ScholarlyPaper(
+        source_key=f"openalex:{openalex_id}", provider="openalex",
+        provider_ids={k: v for k, v in {"openalex": openalex_id, "doi": doi,
+                                         "arxiv": arxiv}.items() if v},
+        doi=doi, arxiv_id=arxiv, openalex_id=openalex_id,
+        title=work.get("title") or work.get("display_name") or "",
+        authors=[a["author"]["display_name"] for a in work.get("authorships") or []
+                 if (a.get("author") or {}).get("display_name")],
+        venue=(primary.get("source") or {}).get("display_name"),
+        year=work.get("publication_year"),
+        published_date=date.fromisoformat(published) if published else None,
+        date_source="openalex.publication_date" if published else None,
+        oa_pdf_url=best.pdf_url if best else None, oa_locations=oa,
+        abstract=_abstract(work.get("abstract_inverted_index")),
+        is_retracted=work.get("is_retracted"),
+        citation_counts={"openalex": int(work.get("cited_by_count") or 0)},
+        publication_status="preprint" if preprint else "published",
+        work_type=work.get("type"), raw=work)
+
+
+class OpenAlexClient:
+    name = "openalex"
+
+    def __init__(self, http: CachedHttp, *, base_url: str = BASE_URL, contact_email: str = "",
+                 api_key: str = "") -> None:
+        self.http = http
+        self.base_url = base_url.rstrip("/")
+        self.contact_email = contact_email
+        self.api_key = api_key
+
+    def _params(self, extra: dict[str, Any]) -> dict[str, Any]:
+        params = dict(extra)
+        if self.contact_email:
+            params["mailto"] = self.contact_email
+        if self.api_key:
+            params["api_key"] = self.api_key
+        return params
+
+    def search(self, query: str, *, year: int | None = None,
+               limit: int = 25) -> list[ScholarlyPaper]:
+        papers: list[ScholarlyPaper] = []
+        cursor: str | None = "*"
+        while cursor and len(papers) < limit:
+            params = {"search": query, "per-page": min(MAX_PER_PAGE, limit - len(papers)),
+                      "cursor": cursor, "select": SELECT}
+            if year is not None:
+                params["filter"] = f"publication_year:{year}"
+            body = self.http.get_json(f"{self.base_url}/works", params=self._params(params),
+                                      secret_params=("api_key",)).data
+            results = body.get("results") or []
+            papers += [parse_work(w) for w in results]
+            cursor = (body.get("meta") or {}).get("next_cursor") if results else None
+        return papers[:limit]
+
+    def work_by_doi(self, doi: str) -> ScholarlyPaper | None:
+        normalized = normalize_doi(doi)
+        if not normalized:
+            return None
+        try:
+            body = self.http.get_json(f"{self.base_url}/works/doi:{normalized}",
+                                      params=self._params({"select": SELECT}),
+                                      secret_params=("api_key",)).data
+        except HttpError as exc:
+            if exc.status == 404:
+                return None
+            raise
+        return parse_work(body)
+
+    def work_by_arxiv(self, arxiv_id: str) -> ScholarlyPaper | None:
+        return self.work_by_doi(arxiv_doi(arxiv_id))

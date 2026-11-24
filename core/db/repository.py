@@ -62,8 +62,28 @@ def insert(session: Session, record: BaseContract) -> bool:
     return session.execute(stmt).first() is not None
 
 
-def insert_many(session: Session, records: Iterable[BaseContract]) -> int:
-    return sum(insert(session, record) for record in records)
+def insert_many(session: Session, records: Iterable[BaseContract],
+                batch_size: int = 500) -> int:
+    """Insert records in batches per contract type; returns how many rows were new."""
+    by_type: dict[type[BaseContract], list[BaseContract]] = {}
+    for record in records:
+        check_provenance(record)
+        by_type.setdefault(type(record), []).append(record)
+    inserted = 0
+    for contract_type, group in by_type.items():
+        model = model_for(contract_type)
+        primary_key = list(inspect(model).primary_key)
+        for start in range(0, len(group), batch_size):
+            rows = [_row_values(r) for r in group[start:start + batch_size]]
+            stmt = (pg_insert(model).values(rows).on_conflict_do_nothing()
+                    .returning(*primary_key))
+            inserted += len(session.execute(stmt).all())
+    return inserted
+
+
+def _validate[T: BaseContract](contract_type: type[T], row: Any) -> T:
+    return contract_type.model_validate(
+        {name: getattr(row, name) for name in contract_type.model_fields})
 
 
 def load[T: BaseContract](session: Session, contract_type: type[T],
@@ -71,9 +91,18 @@ def load[T: BaseContract](session: Session, contract_type: type[T],
     model = model_for(contract_type)
     query = select(model).filter_by(**filters)
     order = model.row_id if hasattr(model, "row_id") else model.created_at  # type: ignore[attr-defined]
-    rows = session.scalars(query.order_by(order)).all()
-    return [contract_type.model_validate(
-        {name: getattr(row, name) for name in contract_type.model_fields}) for row in rows]
+    return [_validate(contract_type, row) for row in session.scalars(query.order_by(order)).all()]
+
+
+def load_in[T: BaseContract](session: Session, contract_type: type[T], column: str,
+                             values: Iterable[str]) -> list[T]:
+    """Records whose `column` is one of `values` (unordered)."""
+    wanted = list(dict.fromkeys(values))
+    if not wanted:
+        return []
+    model = model_for(contract_type)
+    query = select(model).where(getattr(model, column).in_(wanted))
+    return [_validate(contract_type, row) for row in session.scalars(query).all()]
 
 
 def save_run_summary(session: Session, *, run_id: str, started_at: datetime,

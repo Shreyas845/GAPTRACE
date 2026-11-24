@@ -1,0 +1,49 @@
+{
+  "_synthetic": "Hand-written synthetic fixture in the shape of Semantic Scholar /paper/search results. Not a real API response; every title, author and ID is invented.",
+  "total": 3,
+  "offset": 0,
+  "data": [
+    {
+      "paperId": "s2-w1",
+      "externalIds": {"DOI": "10.48550/arxiv.2005.00001", "ArXiv": "2005.00001", "CorpusId": 9001},
+      "title": "Fixture Study of Retrieval-Augmented Readers",
+      "year": 2020,
+      "publicationDate": "2020-05-04",
+      "venue": "arXiv.org",
+      "authors": [{"authorId": "a1", "name": "Ada Fixture"}, {"authorId": "a2", "name": "Bo Testcase"}],
+      "citationCount": 15,
+      "isOpenAccess": true,
+      "openAccessPdf": {"url": "https://arxiv.org/pdf/2005.00001", "status": "GREEN"},
+      "abstract": "We study readers for retrieved passages readers too.",
+      "publicationTypes": ["JournalArticle"]
+    },
+    {
+      "paperId": "s2-w2-preprint",
+      "externalIds": {"ArXiv": "2103.00002", "CorpusId": 9002},
+      "title": "Fixture compression of retrieved passages",
+      "year": 2021,
+      "publicationDate": "2021-02-01",
+      "venue": "arXiv.org",
+      "authors": [{"authorId": "a3", "name": "Cy Placeholder"}, {"authorId": "a4", "name": "Di Sample"}],
+      "citationCount": 2,
+      "isOpenAccess": true,
+      "openAccessPdf": {"url": "https://arxiv.org/pdf/2103.00002", "status": "GREEN"},
+      "abstract": "Compressing passages saves tokens.",
+      "publicationTypes": ["JournalArticle"]
+    },
+    {
+      "paperId": "s2-other",
+      "externalIds": {"CorpusId": 9003},
+      "title": "Fixture study of retrieval augmented readers",
+      "year": 2020,
+      "publicationDate": "2020-07-07",
+      "venue": "Fixture Workshop",
+      "authors": [{"authorId": "a9", "name": "Zed Unrelated"}],
+      "citationCount": 0,
+      "isOpenAccess": false,
+      "openAccessPdf": null,
+      "abstract": null,
+      "publicationTypes": ["Conference"]
+    }
+  ]
+}

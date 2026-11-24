@@ -17,11 +17,13 @@ class Embedder(Protocol):
 class SentenceTransformerEmbedder:
     is_mock = False
 
-    def __init__(self, model_id: str, *, dim: int,
+    def __init__(self, model_id: str, *, dim: int, batch_size: int = 64,
                  loader: Callable[[str, str], Any] = load_sentence_transformer,
                  device_selector: Callable[[], str] = select_device) -> None:
         self.model_id = model_id
         self.dim = dim
+        self.batch_size = batch_size
+        self.device: str | None = None
         self._loader = loader
         self._device_selector = device_selector
         self._model: Any = None
@@ -34,9 +36,11 @@ class SentenceTransformerEmbedder:
         if not texts:
             return []
         if self._model is None:
-            self._model = self._loader(self.model_id, self._device_selector())
+            self.device = self._device_selector()
+            self._model = self._loader(self.model_id, self.device)
         vectors = [[float(x) for x in row] for row in
-                   self._model.encode(list(texts), normalize_embeddings=True)]
+                   self._model.encode(list(texts), normalize_embeddings=True,
+                                      batch_size=self.batch_size, show_progress_bar=False)]
         if vectors and len(vectors[0]) != self.dim:
             raise ValueError(f"{self.model_id} returned dimension {len(vectors[0])}, "
                              f"config expects {self.dim}")

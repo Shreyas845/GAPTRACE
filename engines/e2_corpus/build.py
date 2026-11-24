@@ -1,0 +1,627 @@
+"""Corpus snapshot build (Phase 2 H, docs/PLAN_ADDENDUM_2.md B1-B8).
+
+Stages: discover (OpenAlex and Semantic Scholar, one slice per year), force-include gold
+papers, dedup, relevance filter, enrichment and retraction checks, open-access share
+report, store papers, fetch OA PDFs, parse, chunk, embed, citations, snapshot, BM25,
+manifest. Every stage is idempotent: HTTP responses are cached, rows are inserted with
+ON CONFLICT DO NOTHING on deterministic IDs, PDFs are stored by hash, parsed documents and
+embedded chunks are skipped, so rerunning the command resumes where it stopped.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from collections import Counter
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import yaml
+from sqlalchemy import Engine, func, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.orm import Session
+
+from adapters.embedder import Embedder
+from adapters.http_client import HttpError
+from adapters.scholarly import CitationRecord, ScholarlyPaper
+from adapters.scholarly.crossref import CrossrefClient
+from adapters.scholarly.ids import ARXIV_DOI_PREFIX
+from adapters.scholarly.openalex import OpenAlexClient
+from adapters.scholarly.semantic_scholar import SemanticScholarClient
+from contracts import Chunk, Document, PaperRecord
+from contracts.ids import chunk_id, document_id, paper_id
+from core.config import DepthProfile, Settings, config_hash
+from core.db import repository
+from core.db.models import (
+    ChunkRow,
+    CitationEdgeRow,
+    DocumentRow,
+    DocumentTextRow,
+    PaperMetadataRow,
+    PdfAcquisitionRow,
+    SnapshotPaperRow,
+    SnapshotRow,
+)
+from core.provenance import producer_name, stamp, utc_now
+from engines.e2_corpus.chunking import CHUNKER_VERSION, chunk_document
+from engines.e2_corpus.dedup import CanonicalPaper, dedup
+from engines.e2_corpus.index import CITATION_CONTEXT, bm25_tokens, save_bm25
+from engines.e2_corpus.parse import parse_pdf
+from engines.e2_corpus.pdf_fetch import fetch_pdf, pdf_candidates
+from eval.gold_loaders import PaperRef, load_gap_rows
+
+ENGINE = "e2_corpus"
+VERSION = "0.2.0"
+CONTEXT_PARSER = "semantic-scholar-contexts"
+CONTEXT_CHUNKER = "citation-context-0.1"
+
+
+@dataclass(frozen=True)
+class DomainSpec:
+    name: str
+    label: str
+    queries: list[str]
+
+
+def load_domains(path: Path) -> dict[str, DomainSpec]:
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    return {name: DomainSpec(name, spec["label"], list(spec["queries"]))
+            for name, spec in raw["domains"].items()}
+
+
+def snapshot_id_for(domain: str, as_of: date, cfg_hash: str, paper_ids: Sequence[str]) -> str:
+    key = "|".join([domain, as_of.isoformat(), cfg_hash, ",".join(sorted(paper_ids))])
+    return "S-" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+
+@dataclass
+class BuildServices:
+    settings: Settings
+    profile: DepthProfile
+    engine: Engine
+    openalex: OpenAlexClient
+    s2: SemanticScholarClient
+    crossref: CrossrefClient
+    http: Any
+    embedder: Embedder
+    echo: Callable[[str], None]
+    today: date
+    run_id: str
+    is_mock: bool = False
+
+
+@dataclass
+class BuildRequest:
+    domain: str
+    snapshot_as_of: date
+    limit: int
+    with_citations: bool = True
+    gold_dir: Path | None = None
+
+
+@dataclass
+class _Selection:
+    paper: CanonicalPaper
+    forced: bool
+    relevance: float | None
+
+
+BREAKER_LIMIT = 3
+
+
+@dataclass
+class BuildState:
+    """Per-build counters and failure lists. A provider that answers HTTP 429 three times in
+    a row (after its own retries) is skipped for the rest of the build, and the manifest
+    records it, so a throttled API degrades the build instead of stalling it."""
+
+    echo: Callable[[str], None] = print
+    counts: Counter[str] = field(default_factory=Counter)
+    provider_failures: list[dict[str, Any]] = field(default_factory=list)
+    gold_missing: list[str] = field(default_factory=list)
+    pdf_failures: list[dict[str, Any]] = field(default_factory=list)
+    parse_failures: list[dict[str, Any]] = field(default_factory=list)
+    quarantine: list[dict[str, Any]] = field(default_factory=list)
+    documents: dict[str, str] = field(default_factory=dict)  # paper_id -> document_id
+    consecutive_429: Counter[str] = field(default_factory=Counter)
+    disabled: set[str] = field(default_factory=set)
+
+    def allowed(self, provider: str) -> bool:
+        if provider in self.disabled:
+            self.counts[f"skipped_{provider}"] += 1
+            return False
+        return True
+
+    def ok(self, provider: str) -> None:
+        self.consecutive_429[provider] = 0
+
+    def failed(self, provider: str, exc: HttpError, **context: Any) -> None:
+        self.provider_failures.append({"provider": provider, "status": exc.status, **context})
+        if exc.status != 429:
+            return
+        self.consecutive_429[provider] += 1
+        if self.consecutive_429[provider] >= BREAKER_LIMIT and provider not in self.disabled:
+            self.disabled.add(provider)
+            self.echo(f"      WARNING: {provider} returned HTTP 429 {BREAKER_LIMIT} times in a "
+                      "row; skipping it for the rest of this build (see manifest).")
+
+
+def _prov(svc: BuildServices) -> dict[str, Any]:
+    return stamp(run_id=svc.run_id, producer=producer_name(ENGINE, VERSION), is_mock=svc.is_mock)
+
+
+def _available(p: CanonicalPaper | ScholarlyPaper) -> date | None:
+    return p.first_version_date or p.published_date
+
+
+def _not_after(p: ScholarlyPaper, as_of: date) -> bool:
+    when = _available(p)
+    return when is None or when <= as_of
+
+
+# -- discovery ----------------------------------------------------------------------------
+
+def discover(svc: BuildServices, spec: DomainSpec, req: BuildRequest,
+             st: BuildState) -> list[ScholarlyPaper]:
+    years = list(range(svc.settings.discovery_start_year, req.snapshot_as_of.year + 1))
+    per_slice = max(1, math.ceil(svc.profile.discovery_candidates_per_domain
+                                 / (len(spec.queries) * len(years))))
+    found: list[ScholarlyPaper] = []
+    for query in spec.queries:
+        for year in years:
+            for client in (svc.openalex, svc.s2):
+                if not st.allowed(client.name):
+                    continue
+                try:
+                    papers = client.search(query, year=year, limit=per_slice)
+                except HttpError as exc:
+                    st.failed(client.name, exc, query=query, year=year)
+                    continue
+                st.ok(client.name)
+                st.counts[f"discovered_{client.name}"] += len(papers)
+                found += [p for p in papers if p.title and _not_after(p, req.snapshot_as_of)]
+    return found
+
+
+def gold_papers(svc: BuildServices, spec: DomainSpec, gold_dir: Path | None,
+                st: BuildState) -> list[ScholarlyPaper]:
+    if gold_dir is None or not gold_dir.exists():
+        return []
+    rows = [r for r in load_gap_rows(gold_dir).valid if r.domain == spec.name]
+    refs: list[PaperRef] = list(dict.fromkeys(
+        ref for r in rows for ref in (r.source_paper, r.closing_paper) if ref is not None))
+    out = []
+    for ref in refs:
+        paper: ScholarlyPaper | None = None
+        if st.allowed("openalex"):
+            try:
+                paper = (svc.openalex.work_by_arxiv(ref.value) if ref.kind == "arxiv"
+                         else svc.openalex.work_by_doi(ref.value))
+                st.ok("openalex")
+            except HttpError as exc:
+                st.failed("openalex", exc, gold=str(ref))
+        if paper is None and st.allowed("semantic_scholar"):
+            try:
+                key = f"ARXIV:{ref.value}" if ref.kind == "arxiv" else f"DOI:{ref.value}"
+                paper = svc.s2.batch([key])[0]
+                st.ok("semantic_scholar")
+            except HttpError as exc:
+                st.failed("semantic_scholar", exc, gold=str(ref))
+        if paper is None:
+            st.gold_missing.append(str(ref))
+            continue
+        if ref.kind == "arxiv" and not paper.arxiv_id:
+            paper = paper.model_copy(update={"arxiv_id": ref.value})
+        out.append(paper)
+    st.counts["gold_refs"] = len(refs)
+    return out
+
+
+def select_relevant(svc: BuildServices, spec: DomainSpec, papers: list[CanonicalPaper],
+                    forced: set[str], limit: int, st: BuildState) -> list[_Selection]:
+    instruction = svc.settings.embedder_query_instruction
+    seeds = svc.embedder.embed([instruction + q for q in spec.queries])
+    vectors = svc.embedder.embed([f"{p.title}. {p.abstract or ''}" for p in papers])
+    scored = []
+    for paper, vec in zip(papers, vectors, strict=True):
+        score = max(sum(a * b for a, b in zip(vec, seed, strict=True)) for seed in seeds)
+        scored.append((paper, score))
+    keep_forced = [_Selection(p, True, s) for p, s in scored if p.paper_id in forced]
+    relevant = sorted(((p, s) for p, s in scored if p.paper_id not in forced
+                       and s >= svc.settings.relevance_min_score),
+                      key=lambda t: (-t[1], t[0].paper_id))
+    st.counts["relevant"] = len(relevant) + len(keep_forced)
+    room = max(0, limit - len(keep_forced))
+    return keep_forced + [_Selection(p, False, s) for p, s in relevant[:room]]
+
+
+def enrich(svc: BuildServices, selected: list[_Selection], st: BuildState) -> None:
+    missing = [s.paper for s in selected if not s.paper.s2_id and (s.paper.doi or
+                                                                   s.paper.arxiv_id)]
+    refs = [f"DOI:{p.doi}" if p.doi and not p.doi.startswith(ARXIV_DOI_PREFIX)
+            else f"ARXIV:{p.arxiv_id}" if p.arxiv_id else f"DOI:{p.doi}" for p in missing]
+    if refs and st.allowed("semantic_scholar"):
+        try:
+            for paper, found in zip(missing, svc.s2.batch(refs), strict=True):
+                if found is not None:
+                    paper.s2_id = found.s2_id
+                    paper.citation_counts.update(found.citation_counts)
+                    paper.abstract = paper.abstract or found.abstract
+            st.ok("semantic_scholar")
+        except HttpError as exc:
+            st.failed("semantic_scholar", exc, stage="batch")
+    for sel in selected:
+        doi = sel.paper.doi
+        if not doi or doi.startswith(ARXIV_DOI_PREFIX) or not st.allowed("crossref"):
+            continue
+        try:
+            work = svc.crossref.work(doi)
+            st.ok("crossref")
+        except HttpError as exc:
+            st.failed("crossref", exc, doi=doi)
+            continue
+        if work is not None and work.is_retracted:
+            sel.paper.is_retracted = True
+            if "crossref" not in sel.paper.retraction_sources:
+                sel.paper.retraction_sources.append("crossref")
+
+
+# -- storage ------------------------------------------------------------------------------
+
+def _paper_record(svc: BuildServices, p: CanonicalPaper) -> PaperRecord:
+    license_ = next((loc.license for loc in p.oa_locations if loc.license), None)
+    return PaperRecord(
+        paper_id=p.paper_id, doi=p.doi, arxiv_id=p.arxiv_id, openalex_id=p.openalex_id,
+        s2_id=p.s2_id, title=p.title, authors=p.authors, venue=p.venue,
+        first_version_date=p.first_version_date, published_date=p.published_date,
+        date_source=p.date_source, version_links=p.version_links,
+        retraction_status="retracted" if p.is_retracted else "not_retracted",
+        oa_pdf_url=next((loc.pdf_url for loc in p.oa_locations if loc.pdf_url), None),
+        license=license_, **_prov(svc))
+
+
+def _upsert_metadata(session: Session, svc: BuildServices, p: CanonicalPaper) -> None:
+    suspect = bool(p.first_version_date and p.first_version_date > svc.today)
+    values = {
+        "paper_id": p.paper_id, "provider_ids": p.provider_ids,
+        "citation_counts": p.citation_counts, "publication_status": p.publication_status,
+        "date_suspect": suspect, "date_note": "date after access date" if suspect else None,
+        "retraction_sources": p.retraction_sources,
+        "oa_locations": [loc.model_dump() for loc in p.oa_locations], "abstract": p.abstract,
+        "raw": [{"provider": r.provider, "record": r.raw} for r in p.records], **_prov(svc)}
+    stmt = pg_insert(PaperMetadataRow).values(**values)
+    refresh = {k: stmt.excluded[k] for k in ("provider_ids", "citation_counts",
+                                              "publication_status", "retraction_sources",
+                                              "oa_locations", "abstract", "raw")}
+    session.execute(stmt.on_conflict_do_update(index_elements=["paper_id"], set_=refresh))
+
+
+def store_papers(svc: BuildServices, selected: list[_Selection]) -> None:
+    with Session(svc.engine) as session, session.begin():
+        repository.insert_many(session, [_paper_record(svc, s.paper) for s in selected])
+        for sel in selected:
+            _upsert_metadata(session, svc, sel.paper)
+
+
+def fetch_and_parse(svc: BuildServices, selected: list[_Selection], st: BuildState) -> None:
+    pdf_dir = svc.settings.pdfs_dir
+    for n, sel in enumerate(selected, start=1):
+        p = sel.paper
+        candidates = pdf_candidates(p.oa_locations, p.arxiv_id)
+        if not candidates:
+            st.counts["no_oa_location"] += 1
+            continue
+        with Session(svc.engine) as session:
+            prior = [{c.key: getattr(row, c.key) for c in PdfAcquisitionRow.__table__.columns}
+                     for row in session.scalars(select(PdfAcquisitionRow).where(
+                         PdfAcquisitionRow.paper_id == p.paper_id))]
+        outcome = fetch_pdf(p.paper_id, candidates, svc.http, pdf_dir, prior)
+        if outcome.attempts:
+            with Session(svc.engine) as session, session.begin():
+                for attempt in outcome.attempts:
+                    row = {**attempt, **_prov(svc)}
+                    stmt = pg_insert(PdfAcquisitionRow).values(**row)
+                    session.execute(stmt.on_conflict_do_update(
+                        index_elements=["paper_id", "pdf_url"],
+                        set_={k: stmt.excluded[k] for k in row if k not in {"paper_id",
+                                                                            "pdf_url"}}))
+        if outcome.status != "ok" or outcome.path is None or outcome.document_id is None:
+            st.counts["pdf_failed"] += 1
+            st.pdf_failures.append({"paper_id": p.paper_id, "title": p.title,
+                                    "attempts": [{"url": a["pdf_url"], "status": a["status"],
+                                                  "http_status": a.get("http_status")}
+                                                 for a in outcome.attempts]})
+            continue
+        st.counts["pdf_fetched"] += 1
+        st.documents[p.paper_id] = outcome.document_id
+        _parse_one(svc, p, outcome.document_id, outcome.path, st)
+        if n % 10 == 0:
+            svc.echo(f"  fetched and parsed {n}/{len(selected)} papers")
+
+
+def _parse_one(svc: BuildServices, p: CanonicalPaper, did: str, path: Path,
+               st: BuildState) -> None:
+    with Session(svc.engine) as session:
+        existing = session.get(DocumentRow, did)
+        has_text = session.get(DocumentTextRow, did) is not None
+    if existing is not None and (has_text or existing.parse_status == "failed"):
+        st.counts[f"parse_{existing.parse_status}"] += 1
+        if existing.paper_id != p.paper_id:
+            st.counts["shared_pdf"] += 1
+        entry = {"paper_id": p.paper_id, "document_id": did, "title": p.title,
+                 "warnings": list(existing.warnings)}
+        if existing.parse_status == "quarantined":
+            st.quarantine.append(entry)
+        elif existing.parse_status == "failed":
+            st.parse_failures.append(entry)
+        return
+    data = path.read_bytes()
+    parsed = parse_pdf(data, min_chars_per_page=svc.settings.min_chars_per_page)
+    prov = _prov(svc)
+    document = Document(document_id=did, paper_id=p.paper_id,
+                        sha256=hashlib.sha256(data).hexdigest(), parser=parsed.parser,
+                        parser_version=parsed.parser_version,
+                        has_full_text=parsed.status == "ok", parse_status=parsed.status,
+                        warnings=parsed.warnings, **prov)
+    st.counts[f"parse_{parsed.status}"] += 1
+    if parsed.status == "quarantined":
+        st.quarantine.append({"paper_id": p.paper_id, "document_id": did, "title": p.title,
+                              "warnings": parsed.warnings})
+    elif parsed.status == "failed":
+        st.parse_failures.append({"paper_id": p.paper_id, "document_id": did,
+                                  "title": p.title, "warnings": parsed.warnings})
+    specs = chunk_document(parsed, max_tokens=svc.settings.chunk_max_tokens,
+                           overlap_tokens=svc.settings.chunk_overlap_tokens)
+    chunks = [Chunk(chunk_id=chunk_id(did, c.start, c.end, CHUNKER_VERSION), document_id=did,
+                    paper_id=p.paper_id, section=c.section, page_start=c.page, page_end=c.page,
+                    char_start=c.start, char_end=c.end, text=c.text,
+                    chunker_version=CHUNKER_VERSION, **prov) for c in specs]
+    with Session(svc.engine) as session, session.begin():
+        repository.insert(session, document)
+        if parsed.canonical_text:
+            session.execute(pg_insert(DocumentTextRow).values(
+                document_id=did, text=parsed.canonical_text,
+                char_count=len(parsed.canonical_text), page_count=parsed.page_count,
+                spans=[[s.start, s.end, s.page, s.section, s.kind] for s in parsed.spans],
+                parser=parsed.parser, parser_version=parsed.parser_version, **prov
+            ).on_conflict_do_nothing())
+        repository.insert_many(session, chunks)
+
+
+def embed_chunks(svc: BuildServices, document_ids: Sequence[str]) -> int:
+    if not document_ids:
+        return 0
+    with Session(svc.engine) as session:
+        todo = session.execute(select(ChunkRow.chunk_id, ChunkRow.text).where(
+            ChunkRow.document_id.in_(list(document_ids)), ChunkRow.embedding.is_(None),
+            ChunkRow.section != CITATION_CONTEXT).order_by(ChunkRow.chunk_id)).all()
+    batch = svc.settings.embed_batch_size * 8
+    for start in range(0, len(todo), batch):
+        part = todo[start:start + batch]
+        vectors = svc.embedder.embed([t for _, t in part])
+        with Session(svc.engine) as session, session.begin():
+            session.execute(update(ChunkRow), [{"chunk_id": cid, "embedding": vec}
+                                               for (cid, _), vec in zip(part, vectors,
+                                                                        strict=True)])
+    return len(todo)
+
+
+# -- citations (B5, B7) -------------------------------------------------------------------
+
+def _citer_id(citing: ScholarlyPaper) -> str:
+    year = citing.published_date.year if citing.published_date else citing.year
+    return paper_id(doi=citing.doi, arxiv_id=citing.arxiv_id, title=citing.title, year=year)
+
+
+def _context_records(svc: BuildServices, citer_pid: str,
+                     record: CitationRecord) -> tuple[Document, dict[str, Any], list[Chunk]]:
+    canonical = "\n\n".join(record.contexts)
+    raw = canonical.encode("utf-8")
+    did = document_id(raw)
+    prov = _prov(svc)
+    doc = Document(document_id=did, paper_id=citer_pid, sha256=hashlib.sha256(raw).hexdigest(),
+                   parser=CONTEXT_PARSER, parser_version="1", has_full_text=False,
+                   parse_status="ok", warnings=["citation contexts only, not the full text"],
+                   **prov)
+    text_row = {"document_id": did, "text": canonical, "char_count": len(canonical),
+                "page_count": 0, "spans": [], "parser": CONTEXT_PARSER, "parser_version": "1",
+                **prov}
+    chunks, offset = [], 0
+    for context in record.contexts:
+        start, end = offset, offset + len(context)
+        chunks.append(Chunk(chunk_id=chunk_id(did, start, end, CONTEXT_CHUNKER),
+                            document_id=did, paper_id=citer_pid, section=CITATION_CONTEXT,
+                            char_start=start, char_end=end, text=context,
+                            chunker_version=CONTEXT_CHUNKER, **prov))
+        offset = end + 2
+    return doc, text_row, chunks
+
+
+def fetch_citations(svc: BuildServices, selected: list[_Selection], st: BuildState) -> None:
+    limit = svc.settings.citations_max_per_paper
+    for sel in selected:
+        p = sel.paper
+        with Session(svc.engine) as session:
+            done = session.scalar(select(CitationEdgeRow.citing_paper_id).where(
+                CitationEdgeRow.cited_paper_id == p.paper_id).limit(1))
+        if done is not None:
+            st.counts["citations_cached_papers"] += 1
+            continue
+        ref = p.s2_id or (f"ARXIV:{p.arxiv_id}" if p.arxiv_id else
+                          f"DOI:{p.doi}" if p.doi else None)
+        if ref is None or not st.allowed("semantic_scholar"):
+            continue
+        try:
+            records = svc.s2.citations(ref, limit=limit, cited_date=_available(p),
+                                       today=svc.today)
+            st.ok("semantic_scholar")
+        except HttpError as exc:
+            st.failed("semantic_scholar", exc, stage="citations", paper_id=p.paper_id)
+            continue
+        papers, metas, docs, texts, chunks, edges = [], [], [], [], [], []
+        prov = _prov(svc)
+        for record in records:
+            c = record.citing
+            pid = _citer_id(c)
+            papers.append(PaperRecord(paper_id=pid, doi=c.doi, arxiv_id=c.arxiv_id,
+                                      s2_id=c.s2_id, title=c.title or "(untitled)",
+                                      authors=c.authors, venue=c.venue,
+                                      published_date=c.published_date,
+                                      date_source=record.date_source, **prov))
+            metas.append({"paper_id": pid, "provider_ids": c.provider_ids,
+                          "citation_counts": c.citation_counts,
+                          "publication_status": c.publication_status,
+                          "date_suspect": record.date_suspect, "date_note": record.date_note,
+                          "retraction_sources": [], "oa_locations": [], "abstract": c.abstract,
+                          "raw": [{"provider": c.provider, "record": c.raw}], **prov})
+            context_doc, context_chunk_ids = None, []
+            if record.contexts:
+                doc, text_row, ctx_chunks = _context_records(svc, pid, record)
+                docs.append(doc)
+                texts.append(text_row)
+                chunks += ctx_chunks
+                context_doc, context_chunk_ids = doc.document_id, [x.chunk_id for x in ctx_chunks]
+            edges.append({"cited_paper_id": p.paper_id, "citing_paper_id": pid,
+                          "provider": "semantic_scholar", "citing_date": c.published_date,
+                          "date_source": record.date_source, "date_suspect": record.date_suspect,
+                          "date_note": record.date_note, "has_contexts": bool(record.contexts),
+                          "contexts": record.contexts, "intents": record.intents,
+                          "is_influential": record.is_influential,
+                          "context_document_id": context_doc,
+                          "context_chunk_ids": context_chunk_ids, **prov})
+        with Session(svc.engine) as session, session.begin():
+            repository.insert_many(session, [*papers, *docs, *chunks])
+            for table, rows in ((PaperMetadataRow, metas), (DocumentTextRow, texts),
+                                (CitationEdgeRow, edges)):
+                for start in range(0, len(rows), 500):
+                    session.execute(pg_insert(table).values(rows[start:start + 500])
+                                    .on_conflict_do_nothing())
+        st.counts["citation_edges"] += len(edges)
+        st.counts["citation_context_chunks"] += len(chunks)
+        st.counts["citation_edges_date_suspect"] += sum(e["date_suspect"] for e in edges)
+
+
+# -- snapshot, BM25, manifest -------------------------------------------------------------
+
+def build_bm25(engine: Engine, snapshot_id: str, snapshots_dir: Path) -> Path:
+    """Rebuild the BM25 token file for a snapshot from Postgres."""
+    with Session(engine) as session:
+        members = select(SnapshotPaperRow.paper_id).where(
+            SnapshotPaperRow.snapshot_id == snapshot_id)
+        rows = session.execute(select(ChunkRow.chunk_id, ChunkRow.text).where(
+            ChunkRow.paper_id.in_(members), ChunkRow.section != CITATION_CONTEXT)
+            .order_by(ChunkRow.chunk_id)).all()
+    return save_bm25(snapshots_dir / snapshot_id / "bm25.json.gz", snapshot_id,
+                     [cid for cid, _ in rows], [bm25_tokens(t) for _, t in rows])
+
+
+def build_corpus(svc: BuildServices, req: BuildRequest) -> dict[str, Any]:
+    started = utc_now()
+    spec = load_domains(svc.settings.domains_file)[req.domain]
+    st = BuildState(echo=svc.echo)
+    cfg_hash = config_hash(svc.settings.model_copy(update={"profile": svc.profile.name}))
+
+    svc.echo(f"[1/9] Discovery: {len(spec.queries)} queries x "
+             f"{req.snapshot_as_of.year - svc.settings.discovery_start_year + 1} yearly slices")
+    found = discover(svc, spec, req, st)
+    gold = gold_papers(svc, spec, req.gold_dir, st)
+    forced_keys = {p.source_key for p in gold}
+    canon = dedup(found + gold)
+    forced = {c.paper_id for c in canon if any(r.source_key in forced_keys for r in c.records)}
+    st.counts["after_dedup"] = len(canon)
+    st.counts["forced_gold"] = len(forced)
+    svc.echo(f"      {len(found)} candidates ({st.counts['discovered_openalex']} OpenAlex, "
+             f"{st.counts['discovered_semantic_scholar']} Semantic Scholar), {len(canon)} "
+             f"after dedup, {len(forced)} gold papers force-included")
+
+    svc.echo("[2/9] Relevance filter and selection")
+    selected = select_relevant(svc, spec, canon, forced, req.limit, st)
+    st.counts["selected"] = len(selected)
+    enrich(svc, selected, st)
+    st.counts["retracted"] = sum(s.paper.is_retracted for s in selected)
+
+    with_oa = sum(1 for s in selected if pdf_candidates(s.paper.oa_locations, s.paper.arxiv_id))
+    oa_share = with_oa / len(selected) if selected else 0.0
+    st.counts["with_oa_pdf_location"] = with_oa
+    svc.echo(f"[3/9] Open-access full-text share before download: {with_oa}/{len(selected)} "
+             f"= {oa_share:.0%}")
+    if oa_share < svc.settings.oa_share_warn_threshold:
+        svc.echo(f"      WARNING: open-access share is under "
+                 f"{svc.settings.oa_share_warn_threshold:.0%}; consider narrowing the domain "
+                 "to arXiv-heavy subtopics (PLAN section 10).")
+
+    svc.echo("[4/9] Storing paper records and provider metadata")
+    store_papers(svc, selected)
+    svc.echo("[5/9] Fetching open-access PDFs, parsing and chunking")
+    fetch_and_parse(svc, selected, st)
+    with Session(svc.engine) as session:
+        ok_docs = list(session.scalars(select(DocumentRow.document_id).where(
+            DocumentRow.document_id.in_(list(st.documents.values())),
+            DocumentRow.parse_status == "ok")))
+    svc.echo("[6/9] Embedding chunks")
+    st.counts["embedded_now"] = embed_chunks(svc, ok_docs)
+    if req.with_citations:
+        svc.echo("[7/9] Citing papers and citation contexts (Semantic Scholar)")
+        fetch_citations(svc, selected, st)
+    else:
+        svc.echo("[7/9] Citations skipped (--no-citations)")
+
+    paper_ids = sorted(s.paper.paper_id for s in selected)
+    sid = snapshot_id_for(req.domain, req.snapshot_as_of, cfg_hash, paper_ids)
+    svc.echo(f"[8/9] Snapshot {sid}: membership and BM25 index")
+    with Session(svc.engine) as session, session.begin():
+        session.execute(pg_insert(SnapshotPaperRow).values(
+            [{"snapshot_id": sid, "paper_id": s.paper.paper_id, "forced": s.forced,
+              "relevance": s.relevance} for s in selected]).on_conflict_do_nothing())
+    bm25_path = build_bm25(svc.engine, sid, svc.settings.snapshots_dir)
+
+    with Session(svc.engine) as session:
+        chunk_count = session.scalar(select(func.count()).select_from(ChunkRow).where(
+            ChunkRow.document_id.in_(ok_docs))) or 0
+        embedded = session.scalar(select(func.count()).select_from(ChunkRow).where(
+            ChunkRow.document_id.in_(ok_docs), ChunkRow.embedding.is_not(None))) or 0
+    st.counts["chunks"] = chunk_count
+    st.counts["embedded"] = embedded
+    parsed_ok = st.counts["parse_ok"]
+    manifest: dict[str, Any] = {
+        "snapshot_id": sid, "domain": req.domain, "domain_label": spec.label,
+        "snapshot_as_of": req.snapshot_as_of.isoformat(), "profile": svc.profile.name,
+        "limit": req.limit, "config_hash": cfg_hash, "run_id": svc.run_id,
+        "started_at": started.isoformat(), "finished_at": utc_now().isoformat(),
+        "seed_queries": spec.queries,
+        "years": [svc.settings.discovery_start_year, req.snapshot_as_of.year],
+        "embedder": svc.embedder.model_id, "chunker_version": CHUNKER_VERSION,
+        "counts": dict(sorted(st.counts.items())),
+        "open_access_full_text_share": round(oa_share, 4),
+        "parsed_full_text_share": round(parsed_ok / len(selected), 4) if selected else 0.0,
+        "gold_missing": st.gold_missing, "quarantine": st.quarantine,
+        "parse_failures": st.parse_failures, "pdf_failures": st.pdf_failures,
+        "provider_failures": st.provider_failures,
+        "providers_disabled_after_429": sorted(st.disabled), "bm25_path": str(bm25_path),
+        "is_mock": svc.is_mock,
+    }
+    manifest_path = svc.settings.snapshots_dir / sid / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, default=str), encoding="utf-8")
+    with Session(svc.engine) as session, session.begin():
+        values = {"snapshot_id": sid, "domain": req.domain, "snapshot_as_of": req.snapshot_as_of,
+                  "profile": svc.profile.name, "config_hash": cfg_hash,
+                  "paper_count": len(selected), "manifest": manifest,
+                  "bm25_path": str(bm25_path), **_prov(svc)}
+        stmt = pg_insert(SnapshotRow).values(**values)
+        session.execute(stmt.on_conflict_do_update(
+            index_elements=["snapshot_id"],
+            set_={"manifest": stmt.excluded.manifest, "bm25_path": stmt.excluded.bm25_path}))
+        repository.save_run_summary(
+            session, run_id=svc.run_id, started_at=started, finished_at=utc_now(),
+            status="finished",
+            summary={"profile": {"name": svc.profile.name},
+                     "as_of_date": req.snapshot_as_of.isoformat(), "corpus_snapshot_id": sid,
+                     "config_hash": cfg_hash, "model_ids": {"embedder": svc.embedder.model_id},
+                     "prompt_versions": {}, "is_mock": svc.is_mock, "kind": "corpus_build",
+                     "manifest_path": str(manifest_path)})
+    svc.echo(f"[9/9] Manifest written to {manifest_path}")
+    return manifest

@@ -47,6 +47,12 @@ def test_extra_call_priority_order() -> None:
     assert PROFILES["full"].extra_call_priority == expected
 
 
+def test_retrieval_depths_match_addendum_b9() -> None:
+    fast, full = PROFILES["fast"], PROFILES["full"]
+    assert (fast.rerank_top_k, fast.return_top_k) == (50, 20)
+    assert (full.rerank_top_k, full.return_top_k) == (100, 30)
+
+
 def test_profile_selected_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GAPTRACE_PROFILE", "full")
     assert make_settings().depth.name == "full"
@@ -99,6 +105,15 @@ def test_env_example_copied_as_is_loads_defaults(tmp_path: Path) -> None:
     assert settings.database_url.startswith("postgresql+psycopg://")
     assert settings.provider_config("groq").daily_requests is None
     assert settings.provider_config("groq").keys == []
+
+
+def test_config_hash_ignores_storage_and_hides_the_db_password() -> None:
+    a = make_settings(database_url="postgresql+psycopg://u:secret-pw@localhost:5432/one")
+    b = make_settings(database_url="postgresql+psycopg://u:other@localhost:5432/two",
+                      runs_dir=Path("elsewhere"))
+    assert config_hash(a) == config_hash(b)
+    assert "secret-pw" not in str(a.public_dict())
+    assert config_hash(make_settings(relevance_min_score=0.9)) != config_hash(a)
 
 
 def test_database_url_and_embedding_dim_defaults() -> None:

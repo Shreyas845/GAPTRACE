@@ -1,0 +1,26 @@
+{
+  "_synthetic": "Hand-written synthetic fixtures in the shape of Crossref /works/{doi} messages, keyed by DOI. Not real API responses; every DOI and title is invented.",
+  "10.0000/fixture.journal.002": {
+    "status": "ok",
+    "message": {
+      "DOI": "10.0000/fixture.journal.002",
+      "title": ["Fixture compression of retrieved passages"],
+      "type": "journal-article",
+      "published": {"date-parts": [[2021, 3, 15]]},
+      "issued": {"date-parts": [[2021, 3]]},
+      "license": [{"URL": "https://creativecommons.org/licenses/by/4.0/", "content-version": "vor"}],
+      "is-referenced-by-count": 4
+    }
+  },
+  "10.0000/fixture.journal.003": {
+    "status": "ok",
+    "message": {
+      "DOI": "10.0000/fixture.journal.003",
+      "title": ["Fixture closed-access transformer efficiency study"],
+      "type": "journal-article",
+      "published": {"date-parts": [[2021, 6, 1]]},
+      "updated-by": [{"type": "retraction", "DOI": "10.0000/fixture.retraction.003", "updated": {"date-parts": [[2022, 1, 10]]}, "source": "retraction-watch"}],
+      "is-referenced-by-count": 1
+    }
+  }
+}

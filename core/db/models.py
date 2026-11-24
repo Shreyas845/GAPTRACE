@@ -7,7 +7,7 @@ from datetime import date, datetime
 from typing import Any
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import Boolean, Date, DateTime, Float, Integer, String, Text
+from sqlalchemy import Boolean, Date, DateTime, Float, Index, Integer, String, Text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -152,6 +152,12 @@ class ChunkRow(ProvenanceMixin, Base):
     text: Mapped[str] = mapped_column(Text, nullable=False)
     chunker_version: Mapped[str] = mapped_column(String(32), nullable=False)
     embedding: Mapped[Any | None] = mapped_column(Vector(EMBEDDING_DIM))
+
+    __table_args__ = (
+        Index("ix_chunks_embedding_hnsw", "embedding", postgresql_using="hnsw",
+              postgresql_with={"m": 16, "ef_construction": 64},
+              postgresql_ops={"embedding": "vector_cosine_ops"}),
+    )
 
 
 class RetrievalHitRow(ProvenanceMixin, Base):
@@ -312,3 +318,105 @@ CONTRACT_MODELS: dict[type[BaseContract], type[Base]] = {
 
 APPEND_ONLY_TABLES = frozenset(
     m.__tablename__ for m in CONTRACT_MODELS.values() if getattr(m, "__append_only__", False))
+
+
+# --- Internal tables (not contracts; DECISIONS D-074) ---------------------------------------
+
+
+class DocumentTextRow(ProvenanceMixin, Base):
+    """The immutable canonical text of a parsed document (B6). Never updated or deleted."""
+
+    __tablename__ = "document_texts"
+    __append_only__ = True
+
+    document_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    char_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    page_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    spans: Mapped[list[Any]] = json_list()
+    parser: Mapped[str] = mapped_column(String(64), nullable=False)
+    parser_version: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
+class PaperMetadataRow(ProvenanceMixin, Base):
+    """Provider IDs, raw provider records, per-provider citation counts and flags (B4, B5)."""
+
+    __tablename__ = "paper_metadata"
+
+    paper_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    provider_ids: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    citation_counts: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    publication_status: Mapped[str | None] = mapped_column(String(16))
+    date_suspect: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    date_note: Mapped[str | None] = mapped_column(Text)
+    retraction_sources: Mapped[list[Any]] = json_list()
+    oa_locations: Mapped[list[Any]] = json_list()
+    abstract: Mapped[str | None] = mapped_column(Text)
+    raw: Mapped[list[Any]] = json_list()
+
+
+class PdfAcquisitionRow(ProvenanceMixin, Base):
+    """One attempt to fetch an open-access PDF, with B3 provenance."""
+
+    __tablename__ = "pdf_acquisitions"
+
+    paper_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    pdf_url: Mapped[str] = mapped_column(Text, primary_key=True)
+    landing_url: Mapped[str | None] = mapped_column(Text)
+    source: Mapped[str] = mapped_column(String(32), nullable=False)
+    version_type: Mapped[str | None] = mapped_column(String(32))
+    license: Mapped[str | None] = mapped_column(String(128))
+    access_date: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    http_status: Mapped[int | None] = mapped_column(Integer)
+    content_type: Mapped[str | None] = mapped_column(String(128))
+    sha256: Mapped[str | None] = mapped_column(String(64))
+    document_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    byte_count: Mapped[int | None] = mapped_column(Integer)
+    file_path: Mapped[str | None] = mapped_column(Text)
+    error: Mapped[str | None] = mapped_column(Text)
+
+
+class CitationEdgeRow(ProvenanceMixin, Base):
+    """A citing paper of a cited paper, with contexts and date provenance (B5, B7)."""
+
+    __tablename__ = "citation_edges"
+
+    cited_paper_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    citing_paper_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    citing_date: Mapped[date | None] = mapped_column(Date)
+    date_source: Mapped[str | None] = mapped_column(String(64))
+    date_suspect: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    date_note: Mapped[str | None] = mapped_column(Text)
+    has_contexts: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    contexts: Mapped[list[Any]] = json_list()
+    intents: Mapped[list[Any]] = json_list()
+    is_influential: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    context_document_id: Mapped[str | None] = mapped_column(String(64))
+    context_chunk_ids: Mapped[list[Any]] = json_list()
+
+
+class SnapshotRow(ProvenanceMixin, Base):
+    __tablename__ = "snapshots"
+
+    snapshot_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    domain: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    snapshot_as_of: Mapped[date] = mapped_column(Date, nullable=False)
+    profile: Mapped[str] = mapped_column(String(16), nullable=False)
+    config_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    paper_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    manifest: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    bm25_path: Mapped[str | None] = mapped_column(Text)
+
+
+class SnapshotPaperRow(Base):
+    __tablename__ = "snapshot_papers"
+
+    snapshot_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    paper_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    forced: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    relevance: Mapped[float | None] = mapped_column(Float)
+
+
+IMMUTABLE_INTERNAL_TABLES = frozenset({DocumentTextRow.__tablename__})
