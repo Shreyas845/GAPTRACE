@@ -1,37 +1,24 @@
-"""Deterministic mock responder for E1's IdeaDraft schema (keyword rules, no model)."""
+"""Deterministic mock responder for E1Output, built from the rule-based baseline."""
 
 import re
 from collections.abc import Sequence
 from typing import Any
 
-from adapters.mocks.text import content_tokens
+from engines.e1_idea.baseline import keyword_domain, keyword_queries, sentence_claims
 
-DOMAIN_KEYWORDS = {
-    "retrieval_augmented_llms": {"retrieval", "retrieved", "rag", "language", "reader",
-                                 "tokens", "passage", "question", "answering", "llm"},
-    "supply_chain_ml": {"supply", "inventory", "demand", "forecasting", "forecaster",
-                        "logistics", "routing", "supplier", "retail", "retailers",
-                        "promotions"},
-}
+_IDEA = re.compile(r"<<<\n(.*)\n>>>", re.S)
 
 
-def _sentences(text: str) -> list[str]:
-    return [s.strip() for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s.strip()]
-
-
-def mock_idea_draft(messages: Sequence[dict[str, str]]) -> dict[str, Any]:
-    text = messages[-1]["content"]
-    sentences = _sentences(text)
-    tokens = content_tokens(text)
-    hits = {label: len(tokens & words) for label, words in DOMAIN_KEYWORDS.items()}
-    total = sum(hits.values()) or 1
-    labels = sorted(((label, n / total) for label, n in hits.items() if n),
-                    key=lambda item: -item[1])
-    claims = [{"text": s, "facets": sorted(content_tokens(s))[:3]} for s in sentences[1:4]]
-    flags = [] if tokens & {"benchmarks", "benchmark", "dataset", "data"} else ["no dataset named"]
+def mock_e1_output(messages: Sequence[dict[str, str]]) -> dict[str, Any]:
+    match = _IDEA.search(messages[-1]["content"])
+    text = match.group(1) if match else messages[-1]["content"]
+    claims = sentence_claims(text)
+    domain, confidence = keyword_domain(text)
     return {
-        "claims": claims or [{"text": text, "facets": []}],
-        "target_problems": sentences[:1],
-        "domain_labels": [{"label": label, "confidence": round(c, 2)} for label, c in labels],
-        "ambiguity_flags": flags,
+        "domain": domain, "domain_confidence": confidence,
+        "claims": [{"text": c.text, "span": c.text, "claim_type": c.claim_type,
+                    "facets": c.facets} for c in claims],
+        "target_problems": [c.text for c in claims if c.claim_type == "problem"][:2],
+        "search_queries": keyword_queries(text),
+        "constraints": None, "ambiguity_flags": [],
     }

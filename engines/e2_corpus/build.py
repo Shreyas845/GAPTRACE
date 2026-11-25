@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 from sqlalchemy import Engine, func, select, update
@@ -26,12 +27,12 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from adapters.embedder import Embedder
-from adapters.http_client import HttpError
+from adapters.http_client import CachedHttp, HttpError
 from adapters.scholarly import CitationRecord, ScholarlyPaper
 from adapters.scholarly.crossref import CrossrefClient
-from adapters.scholarly.ids import ARXIV_DOI_PREFIX
+from adapters.scholarly.ids import ARXIV_DOI_PREFIX, arxiv_doi
 from adapters.scholarly.openalex import OpenAlexClient
-from adapters.scholarly.semantic_scholar import SemanticScholarClient
+from adapters.scholarly.semantic_scholar import SemanticScholarClient, assess_citing_date
 from contracts import Chunk, Document, PaperRecord
 from contracts.ids import chunk_id, document_id, paper_id
 from core.config import DepthProfile, Settings, config_hash
@@ -39,6 +40,7 @@ from core.db import repository
 from core.db.models import (
     ChunkRow,
     CitationEdgeRow,
+    DocumentParseRow,
     DocumentRow,
     DocumentTextRow,
     PaperMetadataRow,
@@ -50,9 +52,9 @@ from core.provenance import producer_name, stamp, utc_now
 from engines.e2_corpus.chunking import CHUNKER_VERSION, chunk_document
 from engines.e2_corpus.dedup import CanonicalPaper, dedup
 from engines.e2_corpus.index import CITATION_CONTEXT, bm25_tokens, save_bm25
-from engines.e2_corpus.parse import parse_pdf
+from engines.e2_corpus.parse import PARSER_VERSION, parse_pdf
 from engines.e2_corpus.pdf_fetch import fetch_pdf, pdf_candidates
-from eval.gold_loaders import PaperRef, load_gap_rows
+from eval.gold_loaders import PaperRef, load_gap_rows, load_ideas
 
 ENGINE = "e2_corpus"
 VERSION = "0.2.0"
@@ -129,25 +131,42 @@ class BuildState:
     documents: dict[str, str] = field(default_factory=dict)  # paper_id -> document_id
     consecutive_429: Counter[str] = field(default_factory=Counter)
     disabled: set[str] = field(default_factory=set)
+    # With the shared HTTP client and provider hosts, a disabled provider is switched to
+    # cache-only instead of being skipped outright (D-114).
+    http: CachedHttp | None = None
+    hosts: dict[str, str] = field(default_factory=dict)
 
     def allowed(self, provider: str) -> bool:
-        if provider in self.disabled:
+        if provider in self.disabled and not self._cache_only(provider):
             self.counts[f"skipped_{provider}"] += 1
             return False
         return True
+
+    def _cache_only(self, provider: str) -> bool:
+        return self.http is not None and provider in self.hosts
 
     def ok(self, provider: str) -> None:
         self.consecutive_429[provider] = 0
 
     def failed(self, provider: str, exc: HttpError, **context: Any) -> None:
+        if provider in self.disabled and exc.status is None and "offline" in str(exc):
+            self.counts[f"skipped_{provider}"] += 1
+            return
         self.provider_failures.append({"provider": provider, "status": exc.status, **context})
         if exc.status != 429:
             return
         self.consecutive_429[provider] += 1
         if self.consecutive_429[provider] >= BREAKER_LIMIT and provider not in self.disabled:
             self.disabled.add(provider)
+            if self.http is not None and provider in self.hosts:
+                self.http.offline_hosts.add(self.hosts[provider])
             self.echo(f"      WARNING: {provider} returned HTTP 429 {BREAKER_LIMIT} times in a "
                       "row; skipping it for the rest of this build (see manifest).")
+
+
+def provider_hosts(svc: BuildServices) -> dict[str, str]:
+    return {client.name: urlsplit(client.base_url).hostname or ""
+            for client in (svc.openalex, svc.s2, svc.crossref)}
 
 
 def _prov(svc: BuildServices) -> dict[str, Any]:
@@ -192,8 +211,10 @@ def gold_papers(svc: BuildServices, spec: DomainSpec, gold_dir: Path | None,
     if gold_dir is None or not gold_dir.exists():
         return []
     rows = [r for r in load_gap_rows(gold_dir).valid if r.domain == spec.name]
+    ideas = [i for i in load_ideas(gold_dir).valid if i.domain == spec.name]
     refs: list[PaperRef] = list(dict.fromkeys(
-        ref for r in rows for ref in (r.source_paper, r.closing_paper) if ref is not None))
+        [ref for r in rows for ref in (r.source_paper, r.closing_paper) if ref is not None]
+        + [i.anticipating_paper for i in ideas if i.anticipating_paper is not None]))
     out = []
     for ref in refs:
         paper: ScholarlyPaper | None = None
@@ -345,20 +366,24 @@ def fetch_and_parse(svc: BuildServices, selected: list[_Selection], st: BuildSta
 
 def _parse_one(svc: BuildServices, p: CanonicalPaper, did: str, path: Path,
                st: BuildState) -> None:
+    """Parse once per (document, parser version). An earlier parser version's text and chunks
+    stay as they are; this version's parse is added beside them (D-096)."""
     with Session(svc.engine) as session:
+        done = session.get(DocumentParseRow, (did, PARSER_VERSION))
         existing = session.get(DocumentRow, did)
-        has_text = session.get(DocumentTextRow, did) is not None
-    if existing is not None and (has_text or existing.parse_status == "failed"):
-        st.counts[f"parse_{existing.parse_status}"] += 1
-        if existing.paper_id != p.paper_id:
+    if done is not None:
+        st.counts[f"parse_{done.parse_status}"] += 1
+        if existing is not None and existing.paper_id != p.paper_id:
             st.counts["shared_pdf"] += 1
         entry = {"paper_id": p.paper_id, "document_id": did, "title": p.title,
-                 "warnings": list(existing.warnings)}
-        if existing.parse_status == "quarantined":
+                 "warnings": list(done.warnings)}
+        if done.parse_status == "quarantined":
             st.quarantine.append(entry)
-        elif existing.parse_status == "failed":
+        elif done.parse_status == "failed":
             st.parse_failures.append(entry)
         return
+    if existing is not None and existing.paper_id != p.paper_id:
+        st.counts["shared_pdf"] += 1
     data = path.read_bytes()
     parsed = parse_pdf(data, min_chars_per_page=svc.settings.min_chars_per_page)
     prov = _prov(svc)
@@ -381,7 +406,11 @@ def _parse_one(svc: BuildServices, p: CanonicalPaper, did: str, path: Path,
                     char_start=c.start, char_end=c.end, text=c.text,
                     chunker_version=CHUNKER_VERSION, **prov) for c in specs]
     with Session(svc.engine) as session, session.begin():
-        repository.insert(session, document)
+        repository.insert(session, document)  # the first parse of a document keeps its row
+        session.execute(pg_insert(DocumentParseRow).values(
+            document_id=did, parser_version=parsed.parser_version, parser=parsed.parser,
+            parse_status=parsed.status, has_full_text=parsed.status == "ok",
+            warnings=parsed.warnings, **prov).on_conflict_do_nothing())
         if parsed.canonical_text:
             session.execute(pg_insert(DocumentTextRow).values(
                 document_id=did, text=parsed.canonical_text,
@@ -389,7 +418,8 @@ def _parse_one(svc: BuildServices, p: CanonicalPaper, did: str, path: Path,
                 spans=[[s.start, s.end, s.page, s.section, s.kind] for s in parsed.spans],
                 parser=parsed.parser, parser_version=parsed.parser_version, **prov
             ).on_conflict_do_nothing())
-        repository.insert_many(session, chunks)
+        repository.insert_many(session, chunks,
+                               extra_values={"parser_version": parsed.parser_version})
 
 
 def embed_chunks(svc: BuildServices, document_ids: Sequence[str]) -> int:
@@ -398,6 +428,7 @@ def embed_chunks(svc: BuildServices, document_ids: Sequence[str]) -> int:
     with Session(svc.engine) as session:
         todo = session.execute(select(ChunkRow.chunk_id, ChunkRow.text).where(
             ChunkRow.document_id.in_(list(document_ids)), ChunkRow.embedding.is_(None),
+            ChunkRow.chunker_version == CHUNKER_VERSION,
             ChunkRow.section != CITATION_CONTEXT).order_by(ChunkRow.chunk_id)).all()
     batch = svc.settings.embed_batch_size * 8
     for start in range(0, len(todo), batch):
@@ -413,8 +444,11 @@ def embed_chunks(svc: BuildServices, document_ids: Sequence[str]) -> int:
 # -- citations (B5, B7) -------------------------------------------------------------------
 
 def _citer_id(citing: ScholarlyPaper) -> str:
+    """arXiv-only papers are keyed by their arXiv DOI, as OpenAlex reports them, so the same
+    citer gets the same ID from Semantic Scholar (arXiv ID only) and OpenAlex (D-098)."""
     year = citing.published_date.year if citing.published_date else citing.year
-    return paper_id(doi=citing.doi, arxiv_id=citing.arxiv_id, title=citing.title, year=year)
+    doi = citing.doi or (arxiv_doi(citing.arxiv_id) if citing.arxiv_id else None)
+    return paper_id(doi=doi, arxiv_id=citing.arxiv_id, title=citing.title, year=year)
 
 
 def _context_records(svc: BuildServices, citer_pid: str,
@@ -441,79 +475,203 @@ def _context_records(svc: BuildServices, citer_pid: str,
     return doc, text_row, chunks
 
 
-def fetch_citations(svc: BuildServices, selected: list[_Selection], st: BuildState) -> None:
+@dataclass(frozen=True)
+class CitedPaper:
+    """The identifiers a citation lookup needs, from a CanonicalPaper or a stored record."""
+
+    paper_id: str
+    doi: str | None
+    arxiv_id: str | None
+    s2_id: str | None
+    openalex_id: str | None
+    available: date | None
+
+    @classmethod
+    def of(cls, p: CanonicalPaper | PaperRecord) -> CitedPaper:
+        return cls(p.paper_id, p.doi, p.arxiv_id, p.s2_id, p.openalex_id,
+                   p.first_version_date or p.published_date)
+
+    @property
+    def s2_ref(self) -> str | None:
+        return self.s2_id or (f"ARXIV:{self.arxiv_id}" if self.arxiv_id else
+                              f"DOI:{self.doi}" if self.doi else None)
+
+
+def _openalex_records(svc: BuildServices, cited: CitedPaper,
+                      limit: int) -> list[CitationRecord]:
+    assert cited.openalex_id is not None
+    records = []
+    for work in svc.openalex.citing_works(cited.openalex_id, limit=limit):
+        raw_date = work.published_date.isoformat() if work.published_date else None
+        when, source, suspect, note = assess_citing_date(
+            raw_date, work.year, cited.available, svc.today,
+            exact_source="openalex.publication_date", year_source="openalex.publication_year")
+        records.append(CitationRecord(
+            citing=work.model_copy(update={"published_date": when, "date_source": source}),
+            date_source=source, date_suspect=suspect, date_note=note))
+    return records
+
+
+def _citation_rows(svc: BuildServices, cited: CitedPaper, records: Sequence[CitationRecord],
+                   provider: str) -> tuple[list[Any], list[dict[str, Any]], list[Document],
+                                           list[dict[str, Any]], list[Chunk],
+                                           list[dict[str, Any]]]:
+    papers: list[Any] = []
+    metas, texts, edges = [], [], []
+    docs: list[Document] = []
+    chunks: list[Chunk] = []
+    prov = _prov(svc)
+    for record in records:
+        c = record.citing
+        pid = _citer_id(c)
+        papers.append(PaperRecord(paper_id=pid, doi=c.doi, arxiv_id=c.arxiv_id, s2_id=c.s2_id,
+                                  openalex_id=c.openalex_id, title=c.title or "(untitled)",
+                                  authors=c.authors, venue=c.venue,
+                                  published_date=c.published_date,
+                                  date_source=record.date_source, **prov))
+        metas.append({"paper_id": pid, "provider_ids": c.provider_ids,
+                      "citation_counts": c.citation_counts,
+                      "publication_status": c.publication_status,
+                      "date_suspect": record.date_suspect, "date_note": record.date_note,
+                      "retraction_sources": [], "oa_locations": [], "abstract": c.abstract,
+                      "raw": [{"provider": c.provider, "record": c.raw}], **prov})
+        context_doc, context_chunk_ids = None, []
+        if record.contexts:
+            doc, text_row, ctx_chunks = _context_records(svc, pid, record)
+            docs.append(doc)
+            texts.append(text_row)
+            chunks += ctx_chunks
+            context_doc, context_chunk_ids = doc.document_id, [x.chunk_id for x in ctx_chunks]
+        edges.append({"cited_paper_id": cited.paper_id, "citing_paper_id": pid,
+                      "provider": provider, "citing_date": c.published_date,
+                      "date_source": record.date_source, "date_suspect": record.date_suspect,
+                      "date_note": record.date_note, "has_contexts": bool(record.contexts),
+                      "contexts_available": provider == "semantic_scholar",
+                      "contexts": record.contexts, "intents": record.intents,
+                      "is_influential": record.is_influential,
+                      "context_document_id": context_doc,
+                      "context_chunk_ids": context_chunk_ids, **prov})
+    return papers, metas, docs, texts, chunks, edges
+
+
+def _store_citation_rows(svc: BuildServices, papers: list[Any], metas: list[dict[str, Any]],
+                         docs: list[Document], texts: list[dict[str, Any]], chunks: list[Chunk],
+                         edges: list[dict[str, Any]]) -> None:
+    with Session(svc.engine) as session, session.begin():
+        repository.insert_many(session, [*papers, *docs])
+        repository.insert_many(session, chunks, extra_values={"parser_version": "1"})
+        for table, rows in ((PaperMetadataRow, metas), (DocumentTextRow, texts),
+                            (CitationEdgeRow, edges)):
+            for start in range(0, len(rows), 500):
+                session.execute(pg_insert(table).values(rows[start:start + 500])
+                                .on_conflict_do_nothing())
+
+
+def fetch_citations_for(svc: BuildServices, cited: CitedPaper, st: BuildState,
+                        source: str = "auto") -> tuple[str | None, int]:
+    """Citing papers of one paper: Semantic Scholar when it answers, otherwise OpenAlex's
+    cites filter (no contexts). Returns (source used, edges stored)."""
     limit = svc.settings.citations_max_per_paper
+    records: list[CitationRecord] | None = None
+    used: str | None = None
+    if source in ("auto", "semantic_scholar") and cited.s2_ref and \
+            st.allowed("semantic_scholar"):
+        try:
+            records = svc.s2.citations(cited.s2_ref, limit=limit, cited_date=cited.available,
+                                       today=svc.today)
+            used = "semantic_scholar"
+            st.ok("semantic_scholar")
+        except HttpError as exc:
+            st.failed("semantic_scholar", exc, stage="citations", paper_id=cited.paper_id)
+    if records is None and source in ("auto", "openalex") and cited.openalex_id and \
+            st.allowed("openalex"):
+        try:
+            records = _openalex_records(svc, cited, limit)
+            used = "openalex"
+            st.ok("openalex")
+        except HttpError as exc:
+            st.failed("openalex", exc, stage="citations", paper_id=cited.paper_id)
+    if records is None or used is None:
+        return None, 0
+    rows = _citation_rows(svc, cited, records, used)
+    _store_citation_rows(svc, *rows)
+    edges = rows[5]
+    st.counts[f"citation_edges_{used}"] += len(edges)
+    st.counts["citation_context_chunks"] += len(rows[4])
+    st.counts["citation_edges_date_suspect"] += sum(e["date_suspect"] for e in edges)
+    return used, len(edges)
+
+
+def fetch_citations(svc: BuildServices, selected: list[_Selection], st: BuildState) -> None:
     for sel in selected:
-        p = sel.paper
         with Session(svc.engine) as session:
             done = session.scalar(select(CitationEdgeRow.citing_paper_id).where(
-                CitationEdgeRow.cited_paper_id == p.paper_id).limit(1))
+                CitationEdgeRow.cited_paper_id == sel.paper.paper_id).limit(1))
         if done is not None:
             st.counts["citations_cached_papers"] += 1
             continue
-        ref = p.s2_id or (f"ARXIV:{p.arxiv_id}" if p.arxiv_id else
-                          f"DOI:{p.doi}" if p.doi else None)
-        if ref is None or not st.allowed("semantic_scholar"):
+        fetch_citations_for(svc, CitedPaper.of(sel.paper), st)
+
+
+def backfill_citations(svc: BuildServices, papers: Sequence[CitedPaper],
+                       st: BuildState) -> dict[str, Any]:
+    """Add Semantic Scholar contexts and intents to stored edges and add missing edges.
+    Needs SEMANTIC_SCHOLAR_API_KEY; idempotent; respects the 429 circuit breaker."""
+    counts: Counter[str] = Counter()
+    if not svc.settings.semantic_scholar_api_key.get_secret_value():
+        return {"skipped": "SEMANTIC_SCHOLAR_API_KEY not set"}
+    for cited in papers:
+        with Session(svc.engine) as session:
+            existing = {e.citing_paper_id: e.contexts_available for e in session.scalars(
+                select(CitationEdgeRow).where(CitationEdgeRow.cited_paper_id == cited.paper_id))}
+        if existing and all(existing.values()):
+            counts["papers_already_complete"] += 1
+            continue
+        if not cited.s2_ref or not st.allowed("semantic_scholar"):
+            counts["papers_skipped"] += 1
             continue
         try:
-            records = svc.s2.citations(ref, limit=limit, cited_date=_available(p),
-                                       today=svc.today)
+            records = svc.s2.citations(cited.s2_ref,
+                                       limit=svc.settings.citations_max_per_paper,
+                                       cited_date=cited.available, today=svc.today)
             st.ok("semantic_scholar")
         except HttpError as exc:
-            st.failed("semantic_scholar", exc, stage="citations", paper_id=p.paper_id)
+            st.failed("semantic_scholar", exc, stage="backfill", paper_id=cited.paper_id)
+            counts["papers_failed"] += 1
             continue
-        papers, metas, docs, texts, chunks, edges = [], [], [], [], [], []
-        prov = _prov(svc)
-        for record in records:
-            c = record.citing
-            pid = _citer_id(c)
-            papers.append(PaperRecord(paper_id=pid, doi=c.doi, arxiv_id=c.arxiv_id,
-                                      s2_id=c.s2_id, title=c.title or "(untitled)",
-                                      authors=c.authors, venue=c.venue,
-                                      published_date=c.published_date,
-                                      date_source=record.date_source, **prov))
-            metas.append({"paper_id": pid, "provider_ids": c.provider_ids,
-                          "citation_counts": c.citation_counts,
-                          "publication_status": c.publication_status,
-                          "date_suspect": record.date_suspect, "date_note": record.date_note,
-                          "retraction_sources": [], "oa_locations": [], "abstract": c.abstract,
-                          "raw": [{"provider": c.provider, "record": c.raw}], **prov})
-            context_doc, context_chunk_ids = None, []
-            if record.contexts:
-                doc, text_row, ctx_chunks = _context_records(svc, pid, record)
-                docs.append(doc)
-                texts.append(text_row)
-                chunks += ctx_chunks
-                context_doc, context_chunk_ids = doc.document_id, [x.chunk_id for x in ctx_chunks]
-            edges.append({"cited_paper_id": p.paper_id, "citing_paper_id": pid,
-                          "provider": "semantic_scholar", "citing_date": c.published_date,
-                          "date_source": record.date_source, "date_suspect": record.date_suspect,
-                          "date_note": record.date_note, "has_contexts": bool(record.contexts),
-                          "contexts": record.contexts, "intents": record.intents,
-                          "is_influential": record.is_influential,
-                          "context_document_id": context_doc,
-                          "context_chunk_ids": context_chunk_ids, **prov})
+        papers_, metas, docs, texts, chunks, edges = _citation_rows(svc, cited, records,
+                                                                    "semantic_scholar")
+        new_edges = [e for e in edges if e["citing_paper_id"] not in existing]
+        enrich = [e for e in edges if existing.get(e["citing_paper_id"]) is False]
+        _store_citation_rows(svc, papers_, metas, docs, texts, chunks, new_edges)
         with Session(svc.engine) as session, session.begin():
-            repository.insert_many(session, [*papers, *docs, *chunks])
-            for table, rows in ((PaperMetadataRow, metas), (DocumentTextRow, texts),
-                                (CitationEdgeRow, edges)):
-                for start in range(0, len(rows), 500):
-                    session.execute(pg_insert(table).values(rows[start:start + 500])
-                                    .on_conflict_do_nothing())
-        st.counts["citation_edges"] += len(edges)
-        st.counts["citation_context_chunks"] += len(chunks)
-        st.counts["citation_edges_date_suspect"] += sum(e["date_suspect"] for e in edges)
+            for e in enrich:
+                session.execute(update(CitationEdgeRow).where(
+                    CitationEdgeRow.cited_paper_id == cited.paper_id,
+                    CitationEdgeRow.citing_paper_id == e["citing_paper_id"]).values(
+                    contexts_available=True, has_contexts=e["has_contexts"],
+                    contexts=e["contexts"], intents=e["intents"],
+                    is_influential=e["is_influential"],
+                    context_document_id=e["context_document_id"],
+                    context_chunk_ids=e["context_chunk_ids"]))
+        counts["edges_added"] += len(new_edges)
+        counts["edges_enriched"] += len(enrich)
+        counts["papers_backfilled"] += 1
+    return {"edges_added": 0, "edges_enriched": 0, "papers_already_complete": 0,
+            **dict(counts)}
 
 
 # -- snapshot, BM25, manifest -------------------------------------------------------------
 
-def build_bm25(engine: Engine, snapshot_id: str, snapshots_dir: Path) -> Path:
-    """Rebuild the BM25 token file for a snapshot from Postgres."""
+def build_bm25(engine: Engine, snapshot_id: str, snapshots_dir: Path,
+               chunker_version: str = CHUNKER_VERSION) -> Path:
+    """Rebuild the BM25 token file for a snapshot from Postgres (its chunker version only)."""
     with Session(engine) as session:
         members = select(SnapshotPaperRow.paper_id).where(
             SnapshotPaperRow.snapshot_id == snapshot_id)
         rows = session.execute(select(ChunkRow.chunk_id, ChunkRow.text).where(
-            ChunkRow.paper_id.in_(members), ChunkRow.section != CITATION_CONTEXT)
+            ChunkRow.paper_id.in_(members), ChunkRow.section != CITATION_CONTEXT,
+            ChunkRow.chunker_version == chunker_version)
             .order_by(ChunkRow.chunk_id)).all()
     return save_bm25(snapshots_dir / snapshot_id / "bm25.json.gz", snapshot_id,
                      [cid for cid, _ in rows], [bm25_tokens(t) for _, t in rows])
@@ -522,7 +680,7 @@ def build_bm25(engine: Engine, snapshot_id: str, snapshots_dir: Path) -> Path:
 def build_corpus(svc: BuildServices, req: BuildRequest) -> dict[str, Any]:
     started = utc_now()
     spec = load_domains(svc.settings.domains_file)[req.domain]
-    st = BuildState(echo=svc.echo)
+    st = BuildState(echo=svc.echo, http=svc.http, hosts=provider_hosts(svc))
     cfg_hash = config_hash(svc.settings.model_copy(update={"profile": svc.profile.name}))
 
     svc.echo(f"[1/9] Discovery: {len(spec.queries)} queries x "
@@ -559,9 +717,10 @@ def build_corpus(svc: BuildServices, req: BuildRequest) -> dict[str, Any]:
     svc.echo("[5/9] Fetching open-access PDFs, parsing and chunking")
     fetch_and_parse(svc, selected, st)
     with Session(svc.engine) as session:
-        ok_docs = list(session.scalars(select(DocumentRow.document_id).where(
-            DocumentRow.document_id.in_(list(st.documents.values())),
-            DocumentRow.parse_status == "ok")))
+        ok_docs = list(session.scalars(select(DocumentParseRow.document_id).where(
+            DocumentParseRow.document_id.in_(list(st.documents.values())),
+            DocumentParseRow.parser_version == PARSER_VERSION,
+            DocumentParseRow.parse_status == "ok")))
     svc.echo("[6/9] Embedding chunks")
     st.counts["embedded_now"] = embed_chunks(svc, ok_docs)
     if req.with_citations:
@@ -580,12 +739,15 @@ def build_corpus(svc: BuildServices, req: BuildRequest) -> dict[str, Any]:
     bm25_path = build_bm25(svc.engine, sid, svc.settings.snapshots_dir)
 
     with Session(svc.engine) as session:
+        mine = (ChunkRow.document_id.in_(ok_docs), ChunkRow.chunker_version == CHUNKER_VERSION)
         chunk_count = session.scalar(select(func.count()).select_from(ChunkRow).where(
-            ChunkRow.document_id.in_(ok_docs))) or 0
+            *mine)) or 0
         embedded = session.scalar(select(func.count()).select_from(ChunkRow).where(
-            ChunkRow.document_id.in_(ok_docs), ChunkRow.embedding.is_not(None))) or 0
+            *mine, ChunkRow.embedding.is_not(None))) or 0
     st.counts["chunks"] = chunk_count
     st.counts["embedded"] = embedded
+    st.counts["openalex_queries_capped_without_key"] = getattr(
+        svc.openalex, "truncated_queries", 0)
     parsed_ok = st.counts["parse_ok"]
     manifest: dict[str, Any] = {
         "snapshot_id": sid, "domain": req.domain, "domain_label": spec.label,
@@ -595,6 +757,7 @@ def build_corpus(svc: BuildServices, req: BuildRequest) -> dict[str, Any]:
         "seed_queries": spec.queries,
         "years": [svc.settings.discovery_start_year, req.snapshot_as_of.year],
         "embedder": svc.embedder.model_id, "chunker_version": CHUNKER_VERSION,
+        "parser_version": PARSER_VERSION,
         "counts": dict(sorted(st.counts.items())),
         "open_access_full_text_share": round(oa_share, 4),
         "parsed_full_text_share": round(parsed_ok / len(selected), 4) if selected else 0.0,

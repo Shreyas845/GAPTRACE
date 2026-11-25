@@ -74,6 +74,6 @@ def extract(ctx: EngineContext, chunks: Iterable[Chunk], roles: Sequence[PaperRo
                         evidence_type=evidence_type, quote=quote, char_start=doc_start,
                         char_end=doc_end, quote_verified=True,
                         abstract_only=not doc.has_full_text, extractor_version=EXTRACTOR_VERSION,
-                        confidence=0.5, **ctx.prov(ENGINE, VERSION))
+                        confidence=0.5, **ctx.prov(ENGINE, VERSION, stub=True))
                     break
     return list(out.values()), processed

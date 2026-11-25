@@ -157,3 +157,46 @@ uv run gaptrace verify-offsets --domain nlp --sample 20
 ```powershell
 uv run gaptrace eval-retrieval
 ```
+
+### LLM, E1/E4 and evaluation (Phase 3)
+
+Models are pinned in `.env` (`GAPTRACE_<PROVIDER>_MODEL`). Every LLM command takes `--max-calls`
+(default: the profile's `max_llm_calls`, 400 on fast) and writes to `.cache/llm/usage.jsonl`.
+
+```powershell
+uv run gaptrace smoke-llm
+```
+
+```powershell
+uv run gaptrace llm-usage
+```
+
+```powershell
+uv run gaptrace citing --paper arXiv:2106.09685 --domain nlp --source openalex --refresh
+```
+
+```powershell
+uv run gaptrace backfill-citations --snapshot S-e14238c228f2ad55
+```
+
+```powershell
+uv run gaptrace landscape --snapshot S-cf65e55767dd7a97
+```
+
+```powershell
+uv run gaptrace eval-e4 --llm real
+```
+
+```powershell
+uv run gaptrace eval-e1 --llm real
+```
+
+A run with the real LLM needs a snapshot (E5-E8 are still stubs, so export stays refused):
+
+```powershell
+uv run gaptrace run --idea-file tests/fixtures/idea_rag.txt --as-of 2026-12-01 --snapshot S-e14238c228f2ad55 --llm real
+```
+
+```powershell
+uv run gaptrace run --idea-id TH-I01 --as-of 2026-12-01 --snapshot S-cf65e55767dd7a97 --llm real
+```

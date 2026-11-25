@@ -1,9 +1,11 @@
 """Offline corpus build end to end: synthetic API fixtures, generated PDFs, mock models."""
 
+import dataclasses
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -21,16 +23,24 @@ from core.config import PROFILES, Settings
 from core.db.models import (
     ChunkRow,
     CitationEdgeRow,
+    DocumentParseRow,
     DocumentTextRow,
     PaperRecordRow,
+    PdfAcquisitionRow,
     SnapshotPaperRow,
 )
 from engines.common import EngineContext
 from engines.e2_corpus import discover
-from engines.e2_corpus.build import BuildRequest, BuildServices, build_bm25, build_corpus
+from engines.e2_corpus.build import (
+    BuildRequest,
+    BuildServices,
+    BuildState,
+    build_bm25,
+    build_corpus,
+)
 from engines.e2_corpus.index import load_bm25
 from engines.e2_corpus.retrieval import SearchFilters, SnapshotRetriever
-from eval.gold_loaders import GAP_COLUMNS, load_gap_rows
+from eval.gold_loaders import GAP_COLUMNS, IDEA_COLUMNS, load_gap_rows
 from eval.retrieval_eval import evaluate_rows, recall_summary
 from tests.fakes.pdfs import make_bad_pdf, make_paper_pdf
 from tests.fakes.scholarly_api import FakeScholarlyApi
@@ -45,6 +55,9 @@ W4 = paper_id(doi="10.48550/arxiv.2109.00004")
 GOLD_ROW = ('TG1,Tester,nlp,arXiv:2005.00001,2020,"Readers process every retrieved passage at '
             'full length.",4 Limitations,EXPLICIT,arXiv:2109.00004,20-09-2021,Shows it.,'
             'PARTIALLY_ADDRESSED,2,synthetic test row')
+IDEA_ROW = ('TI1,Tester,nlp,"Compress passages before reading. Keep accuracy close. Test it on '
+            'question answering.",ANTICIPATED,arXiv:2103.00002,,synthetic test idea')
+W2_PREPRINT = paper_id(doi="10.48550/arxiv.2103.00002")  # arXiv-only: keyed by arXiv DOI
 
 
 @dataclass
@@ -78,6 +91,8 @@ def built(pg_url: str, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Bui
     gold.mkdir(parents=True)
     (gold / "gaprows_tester.csv").write_text(",".join(GAP_COLUMNS) + "\n" + GOLD_ROW + "\n",
                                              encoding="utf-8")
+    (gold / "ideas_tester.csv").write_text(",".join(IDEA_COLUMNS) + "\n" + IDEA_ROW + "\n",
+                                           encoding="utf-8")
     settings = Settings(_env_file=None, discovery_start_year=2020, relevance_min_score=-1.0,
                         snapshots_dir=root / "snapshots", pdfs_dir=root / "pdfs",
                         cache_dir=root / "cache", domains_file=root / "domains.yaml",
@@ -109,7 +124,7 @@ def test_manifest_counts_and_shares(built: Built) -> None:
     m = built.manifest
     counts = m["counts"]
     assert m["snapshot_id"].startswith("S-") and len(m["snapshot_id"]) == 18
-    assert counts["forced_gold"] == 2 and m["gold_missing"] == []
+    assert counts["forced_gold"] == 3 and m["gold_missing"] == []
     assert counts["discovered_openalex"] == 4 and counts["discovered_semantic_scholar"] == 3
     assert counts["selected"] == counts["after_dedup"] == 6
     assert counts["pdf_fetched"] == 4 and counts["no_oa_location"] == 2
@@ -126,10 +141,44 @@ def test_every_chunk_resolves_to_its_canonical_text(built: Built) -> None:
     with Session(built.engine) as session:
         rows = session.execute(
             select(ChunkRow.text, ChunkRow.char_start, ChunkRow.char_end, DocumentTextRow.text)
-            .join(DocumentTextRow, DocumentTextRow.document_id == ChunkRow.document_id)
+            .join(DocumentTextRow, (DocumentTextRow.document_id == ChunkRow.document_id)
+                  & (DocumentTextRow.parser_version == ChunkRow.parser_version))
             .where(ChunkRow.run_id == built.svc.run_id)).all()
     assert rows
     assert all(canonical[start:end] == text for text, start, end, canonical in rows)
+
+
+def test_a_new_parser_version_reparses_beside_the_old_parse(
+        built: Built, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A parser upgrade adds a parse, a canonical text and chunks beside the old ones."""
+    from engines.e2_corpus import build as build_module
+
+    with Session(built.engine) as session:
+        doc_id, path = session.execute(
+            select(PdfAcquisitionRow.document_id, PdfAcquisitionRow.file_path).where(
+                PdfAcquisitionRow.paper_id == W1, PdfAcquisitionRow.status == "ok")).one()
+        old_text = session.scalars(select(DocumentTextRow.text).where(
+            DocumentTextRow.document_id == doc_id)).one()
+    real_parse = build_module.parse_pdf
+
+    def parse_as_new_version(data: bytes, **kwargs: Any) -> Any:
+        return dataclasses.replace(real_parse(data, **kwargs), parser_version="9.9-test")
+
+    monkeypatch.setattr(build_module, "parse_pdf", parse_as_new_version)
+    monkeypatch.setattr(build_module, "PARSER_VERSION", "9.9-test")
+    monkeypatch.setattr(build_module, "CHUNKER_VERSION", "sections-0.2/p9.9-test")
+    paper = SimpleNamespace(paper_id=W1, title="Fixture")
+    build_module._parse_one(built.svc, paper, doc_id, Path(path),  # type: ignore[arg-type]
+                            BuildState(echo=lambda line: None))
+    with Session(built.engine) as session:
+        texts = dict(session.execute(select(DocumentTextRow.parser_version, DocumentTextRow.text)
+                                     .where(DocumentTextRow.document_id == doc_id)).all())
+        parses = session.scalars(select(DocumentParseRow.parser_version).where(
+            DocumentParseRow.document_id == doc_id)).all()
+        new_chunks = session.scalar(select(func.count()).select_from(ChunkRow).where(
+            ChunkRow.document_id == doc_id, ChunkRow.parser_version == "9.9-test"))
+    assert len(texts) == 2 and "9.9-test" in texts and old_text in texts.values()
+    assert "9.9-test" in parses and new_chunks
 
 
 def test_rerun_is_idempotent_and_does_not_refetch(built: Built) -> None:
@@ -226,7 +275,7 @@ def test_snapshot_membership_and_gold_force_inclusion(built: Built) -> None:
             SnapshotPaperRow.forced.is_(True))))
         w2_links = session.scalar(select(PaperRecordRow.version_links).where(
             PaperRecordRow.paper_id == W2))
-    assert forced == {W1, W4}
+    assert forced == {W1, W4, W2_PREPRINT}  # gap-row papers and the idea's anticipating paper
     assert w2_links == ["https://arxiv.org/abs/2103.00002"]
 
 

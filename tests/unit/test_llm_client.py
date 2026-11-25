@@ -163,7 +163,9 @@ def test_usage_is_logged_per_run_and_keys_never_logged(tmp_path: Path) -> None:
         client.structured(MESSAGES, Answer, schema_version="s1")
         client.structured(MESSAGES, Answer, schema_version="s1")
 
-    records = usage.records
+    failed = [r for r in usage.records if r.get("failed")]
+    assert [(r["failed"], r["key_index"]) for r in failed] == [("http_429_unknown", 0)]
+    records = [r for r in usage.records if not r.get("failed")]
     assert [r["cached"] for r in records] == [False, True]
     assert records[0]["run_id"] == "R-USAGE"
     assert records[0]["provider"] == "a" and records[0]["model"] == "model-a"

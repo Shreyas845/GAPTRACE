@@ -5,12 +5,24 @@ E1 -> E2 discover -> E4 -> E5 form (gaps, frozen conditions) -> E2 closure retri
 E2 closure retrieval] -> E3 -> (E6 || E7) -> E8.
 """
 
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from langgraph.graph import END, START, StateGraph
 
-from contracts import GapObject, GapVerdict
+from contracts import (
+    Chunk,
+    EvidenceRecord,
+    GapObject,
+    GapVerdict,
+    IdeaProfile,
+    PaperRecord,
+    PaperRole,
+    RetrievalHit,
+)
 from contracts.enums import GapStatus
+from core.llm import CallBudgetExhausted
 from engines import (
     e1_idea,
     e2_corpus,
@@ -22,12 +34,79 @@ from engines import (
     e8_report,
 )
 from engines.common import EngineContext
+from engines.e2_corpus.index import section_type
+from engines.e2_corpus.retrieval import SnapshotRetriever
+from engines.e3_landscape.snapshot import snapshot_landscape
+from engines.e4_evidence.roles import (
+    E4Stats,
+    extract_competitor_evidence,
+    extract_gap_candidates,
+)
 from engines.e5_verify import conditions as e5_conditions
 from engines.e5_verify import formation as e5_formation
 from orchestration.deps import EngineDeps
 from orchestration.state import RunState
 
 MAX_TARGETED_ROUNDS = 2
+
+
+@dataclass
+class E4Run:
+    records: list[EvidenceRecord]
+    chunks: dict[str, Chunk]
+    stats: dict[str, Any]
+
+
+def _role_papers(roles: Sequence[PaperRole], role: str, limit: int) -> list[str]:
+    return list(dict.fromkeys(r.paper_id for r in roles if r.role == role))[:limit]
+
+
+def run_e4(context: EngineContext, deps: EngineDeps, idea: IdeaProfile,
+           roles: Sequence[PaperRole], papers: dict[str, PaperRecord],
+           hits: Sequence[RetrievalHit], chunks: dict[str, Chunk]) -> E4Run:
+    profile = deps.profile
+    stats = E4Stats()
+    records: list[EvidenceRecord] = []
+    loaded: dict[str, Chunk] = {}
+    claims = [{"claim_id": c.claim_id, "text": c.text} for c in idea.claims]
+    budget_stop = None
+    try:
+        for pid in _role_papers(roles, "GAP_SOURCE", profile.e4_papers_per_role):
+            paper_chunks = deps.retriever.paper_chunks(pid)
+            loaded.update({c.chunk_id: c for c in paper_chunks})
+            found, s = extract_gap_candidates(
+                context, papers[pid], paper_chunks, deps.retriever.canonical_text, deps.llm,
+                max_chunks=profile.e4_chunks_per_paper,
+                max_items=profile.e4_candidates_per_paper,
+                abstract_only=_abstract_only(paper_chunks))
+            records += found
+            stats.add(s)
+        hit_order = {h.chunk_id: i for i, h in enumerate(hits)}
+        for pid in _role_papers(roles, "COMPETITOR", profile.e4_papers_per_role):
+            paper_chunks = deps.retriever.paper_chunks(pid)
+            loaded.update({c.chunk_id: c for c in paper_chunks})
+            ordered = sorted(paper_chunks, key=lambda c: (
+                hit_order.get(c.chunk_id, len(hit_order)), c.char_start))
+            found, s = extract_competitor_evidence(
+                context, papers[pid], ordered, claims, deps.retriever.canonical_text, deps.llm,
+                max_chunks=profile.e4_chunks_per_paper,
+                abstract_only=_abstract_only(paper_chunks))
+            records += found
+            stats.add(s)
+    except CallBudgetExhausted as exc:
+        budget_stop = str(exc)
+    summary = {**{k: getattr(stats, k) for k in ("papers", "llm_calls", "llm_failures",
+                                                  "proposed", "verified",
+                                                  "dropped_unverified", "stored")},
+               "verification_rate": stats.verification_rate, "drop_rate": stats.drop_rate,
+               "budget_stop": budget_stop, "failure_reasons": stats.failure_reasons[:5]}
+    new_chunks = {k: v for k, v in loaded.items() if k not in chunks}
+    return E4Run(records, new_chunks, summary)
+
+
+def _abstract_only(paper_chunks: Sequence[Chunk]) -> bool:
+    return not any(section_type(c.section) not in {"abstract", "citation_context"}
+                   for c in paper_chunks)
 
 
 def latest_verdicts(verdicts: list[GapVerdict]) -> dict[str, GapVerdict]:
@@ -53,11 +132,14 @@ def build_graph(deps: EngineDeps) -> Any:
                              clock=deps.clock)
 
     def idea_node(state: RunState) -> dict[str, Any]:
-        idea = e1_idea.formalize_idea(ctx(state), state["idea_text"], deps.llm)
-        return {"idea": idea, "records": [idea]}
+        result = e1_idea.formalize_idea(ctx(state), state["idea_text"], deps.llm)
+        return {"idea": result.profile, "e1_queries": result.queries,
+                "e1_method": result.method, "e1_failure": result.llm_failure,
+                "records": [result.profile]}
 
     def discover_node(state: RunState) -> dict[str, Any]:
-        found = e2_corpus.discover(ctx(state), state["idea"], deps.retriever)
+        found = e2_corpus.discover(ctx(state), state["idea"], deps.retriever,
+                                   queries=state.get("e1_queries", []))
         return {
             "papers": found.papers, "roles": found.roles, "documents": found.documents,
             "chunks": found.chunks, "hits": found.hits, "evidence": {}, "extracted": set(),
@@ -65,9 +147,22 @@ def build_graph(deps: EngineDeps) -> Any:
             "records": found.created,
         }
 
-    def extract_node(state: RunState) -> dict[str, Any]:
+    def evidence_node(state: RunState) -> dict[str, Any]:
+        """E4 with the LLM: GAP_SOURCE candidates and COMPETITOR evidence for the top papers
+        of each role (fast profile: 8 papers, 12 chunks each)."""
+        context = ctx(state)
+        found = run_e4(context, deps, state["idea"], state["roles"], state["papers"],
+                       state["hits"], state["chunks"])
+        new = [e for e in found.records if e.evidence_id not in state["evidence"]]
+        return {"evidence": {**state["evidence"], **{e.evidence_id: e for e in new}},
+                "chunks": {**state["chunks"], **found.chunks}, "e4_stats": found.stats,
+                "records": new}
+
+    def closure_extract_node(state: RunState) -> dict[str, Any]:
+        """Closure candidates keep the Phase 1 cue stub until E5 is built (Phase 4)."""
+        closure_roles = [r for r in state["roles"] if r.role == "CLOSURE_CANDIDATE"]
         evidence, done = e4_evidence.extract(ctx(state), state["chunks"].values(),
-                                             state["roles"], state["documents"],
+                                             closure_roles, state["documents"],
                                              state["extracted"])
         new = [e for e in evidence if e.evidence_id not in state["evidence"]]
         return {"evidence": {**state["evidence"], **{e.evidence_id: e for e in new}},
@@ -118,9 +213,15 @@ def build_graph(deps: EngineDeps) -> Any:
         return "e3_landscape"
 
     def landscape_node(state: RunState) -> dict[str, Any]:
-        return {"landscape": e3_landscape.describe(
+        """E3: descriptive counts for this run's papers and, on a stored snapshot, for the
+        whole snapshot. No scores (CLAUDE.md 2.1 rule 4)."""
+        landscape = e3_landscape.describe(
             list(state["papers"].values()), state["roles"], list(state["documents"].values()),
-            list(state["chunks"].values()))}
+            list(state["chunks"].values()))
+        if isinstance(deps.retriever, SnapshotRetriever):
+            landscape["snapshot"] = snapshot_landscape(deps.retriever.engine,
+                                                       deps.retriever.snapshot_id)
+        return {"landscape": landscape}
 
     def align_node(state: RunState) -> dict[str, Any]:
         claims = e6_align.assess_claims(
@@ -144,10 +245,10 @@ def build_graph(deps: EngineDeps) -> Any:
     graph = StateGraph(RunState)
     graph.add_node("e1_idea", idea_node)
     graph.add_node("e2_discover", discover_node)
-    graph.add_node("e4_extract", extract_node)
+    graph.add_node("e4_extract", evidence_node)
     graph.add_node("e5_form", form_node)
     graph.add_node("e2_closure", closure_node)
-    graph.add_node("e4_closure", extract_node)
+    graph.add_node("e4_closure", closure_extract_node)
     graph.add_node("e5_verify", verify_node)
     graph.add_node("e3_landscape", landscape_node)
     graph.add_node("e6_align", align_node)

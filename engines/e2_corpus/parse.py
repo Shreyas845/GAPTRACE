@@ -18,7 +18,8 @@ import pymupdf
 
 PARSER_NAME = "pymupdf-layout"
 _PYMUPDF_VERSION = getattr(pymupdf, "__version__", None) or getattr(pymupdf, "VersionBind", "?")
-PARSER_VERSION = f"0.2+pymupdf-{_PYMUPDF_VERSION}"
+PARSER_RELEASE = "0.3"
+PARSER_VERSION = f"{PARSER_RELEASE}+pymupdf-{_PYMUPDF_VERSION}"
 
 PAGE_JOIN = "\f"
 BLOCK_JOIN = "\n\n"
@@ -43,6 +44,14 @@ _ARXIV_STAMP = re.compile(r"arxiv:\s*\d{4}\.\d{4,5}(v\d+)?\s*\[", re.I)
 _ABSTRACT_INLINE = re.compile(r"^\s*abstract\b", re.I)
 _SECTION_NUMBER = re.compile(r"(?:\d+(?:\.\d+)*|[A-H](?:\.\d+)*)\.?")
 SAME_LINE_TOLERANCE = 3.0
+_COPYRIGHT = re.compile(r"copyright|©|open[ -]access article|creative commons|licen[cs]e[ds]? "
+                        r"under|all rights reserved|received:? \d|accepted:? \d|published:? \d",
+                        re.I)
+_AFFILIATION = re.compile(r"universit|department|institute|school of|laborator|college|"
+                          r"faculty|corresponding author", re.I)
+_FRONT_LABEL = re.compile(r"^\s*(key\s*words|index terms|article history|history|jel|"
+                          r"msc|subject classification)", re.I)
+MIN_INFERRED_ABSTRACT_CHARS = 300
 
 
 @dataclass(frozen=True)
@@ -194,8 +203,70 @@ def _heading_name(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def despace(text: str) -> str:
+    """Undo letter spacing ("a b s t r a c t" -> "abstract", "a r t i c l e  i n f o" ->
+    "article info"); other text is returned unchanged."""
+    tokens = text.split()
+    if len(tokens) < 4 or not all(len(t) == 1 and t.isalpha() for t in tokens):
+        return text
+    words = re.split(r"\s{2,}", text.strip())
+    return " ".join(w.replace(" ", "") for w in words)
+
+
 def _bare(name: str) -> str:
-    return _NUMBER_PREFIX.sub("", name).strip().rstrip(".:").lower()
+    return _NUMBER_PREFIX.sub("", despace(name)).strip().rstrip(".:").lower()
+
+
+def _letters(text: str) -> str:
+    return re.sub(r"[^A-Za-z]", "", text)
+
+
+def _capitals_heading(text: str) -> bool:
+    """A numbered heading in capitals ("I. INTRODUCTION"), which IEEE sets in the body font."""
+    if not _NUMBERED.match(text):
+        return False
+    rest = _letters(_NUMBER_PREFIX.sub("", text))
+    return len(rest) >= 3 and rest.isupper()
+
+
+def _is_structural(name: str) -> bool:
+    bare = _bare(name)
+    return bool(_NUMBERED.match(name)) or bare in KNOWN_HEADINGS or bare == "abstract"
+
+
+def _prose(text: str, min_words: int = 3) -> bool:
+    """Running text rather than names, emails, notices or affiliations. Abstracts are often
+    one block per line, so a block needs only a few words; the caller checks total length."""
+    words = text.split()
+    letters = _letters(text)
+    if len(words) < min_words or not letters or "@" in text:
+        return False
+    if _COPYRIGHT.search(text) or (_AFFILIATION.search(text) and len(text) < 250):
+        return False
+    return sum(c.islower() for c in letters) / len(letters) >= 0.55
+
+
+def _infer_abstract(pages: list[list[_Block]]) -> bool:
+    """Label the prose paragraph(s) right before the first structural heading on pages 1-2
+    as the abstract, for layouts with no "Abstract" label (Hindawi, INFORMS, some arXiv)."""
+    ordered = [b for blocks in pages[:2] for b in blocks]
+    first = next((i for i, b in enumerate(ordered) if b.kind == "heading"), None)
+    if first is None:
+        return False
+    run: list[_Block] = []
+    for b in reversed(ordered[:first]):
+        if b.kind in {"boilerplate", "title"}:
+            continue
+        if not run and _FRONT_LABEL.match(b.text):
+            continue
+        if not _prose(b.text):
+            break
+        run.append(b)
+    if sum(len(b.text) for b in run) < MIN_INFERRED_ABSTRACT_CHARS:
+        return False
+    for b in run:
+        b.kind, b.section = "body", "Abstract"
+    return True
 
 
 def _merge_split_numbers(blocks: list[_Block]) -> list[_Block]:
@@ -223,7 +294,7 @@ def _title_blocks(blocks: list[_Block], body_size: float, page_height: float) ->
     """Every block in the top 40% of page 1 set in the largest font, so a title broken over
     several blocks is kept whole."""
     top = [b for b in blocks if b.kind != "boilerplate" and b.y0 < page_height * 0.4
-           and b.size >= body_size + 2]
+           and b.size >= body_size + 2 and len(_letters(b.text)) >= 3]  # not drop caps
     if not top:
         return []
     largest = max(b.size for b in top)
@@ -236,9 +307,11 @@ def _is_heading(b: _Block, body_size: float) -> bool:
         return False
     if _bare(text) == "abstract":
         return True  # often set in the body font (ICLR, NeurIPS), so no emphasis check
+    if len(_letters(_bare(text))) < 3:
+        return False  # drop caps and stray numbers
     if text.endswith(".") and not _NUMBERED.match(text):
         return False
-    emphasised = b.bold >= 0.6 or b.size >= body_size + 1.0
+    emphasised = b.bold >= 0.6 or b.size >= body_size + 1.0 or _capitals_heading(text)
     if not emphasised:
         return False
     return bool(_NUMBERED.match(text)) or _bare(text) in KNOWN_HEADINGS or \
@@ -283,13 +356,16 @@ def parse_pdf(data: bytes, *,
 
     section: str | None = None
     in_references = False
-    seen_heading = False
+    seen_heading = False  # a structural heading: numbered, a known name, or Abstract
     for page_blocks in pages:
         for b in page_blocks:
             if b.kind in {"boilerplate", "title"}:
                 continue
             if _is_heading(b, body_size):
                 name = _heading_name(b.text)
+                if not seen_heading and b.page <= 2 and not _is_structural(name):
+                    b.kind = "front_matter"  # author lines, journal labels in large type
+                    continue
                 if in_references and not _APPENDIX.match(name):
                     b.kind, b.section = "references", section
                     continue
@@ -298,13 +374,18 @@ def parse_pdf(data: bytes, *,
                 section = "Abstract" if _bare(name) == "abstract" else name
                 b.kind, b.section = "heading", section
                 continue
-            if not seen_heading and _ABSTRACT_INLINE.match(b.text) and len(b.text) > 200:
+            if (section != "Abstract" and b.page <= 2 and not seen_heading
+                    and _ABSTRACT_INLINE.match(b.text) and len(b.text) >= 60):
                 seen_heading, section = True, "Abstract"
             if not seen_heading and b.page == 1:
                 b.kind = "front_matter"
                 continue
             b.kind = "references" if in_references else "body"
             b.section = section
+
+    inferred = False
+    if not any(b.section == "Abstract" and b.kind == "body" for blocks in pages for b in blocks):
+        inferred = _infer_abstract(pages)
 
     texts, spans, offset = [], [], 0
     for page_no, page_blocks in enumerate(pages, start=1):
@@ -339,6 +420,8 @@ def parse_pdf(data: bytes, *,
         warnings.append("sections_missing")
     if quality["chars_per_page"] < min_chars_per_page:
         warnings.append("text_too_short")
+    if inferred:
+        warnings.append("abstract_inferred")
     if not title and metadata_title:
         title = metadata_title
         warnings.append("title_from_metadata")

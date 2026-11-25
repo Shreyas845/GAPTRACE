@@ -13,9 +13,11 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from engines.e2_corpus.parse import ParsedDocument, Span
+from engines.e2_corpus.parse import PARSER_RELEASE, ParsedDocument, Span
 
-CHUNKER_VERSION = "section-sentences-0.2"
+# The parser release is part of the chunker version, so chunks of a re-parse get new IDs and
+# never collide with chunks of an earlier parse of the same document (D-096).
+CHUNKER_VERSION = f"sections-0.2/p{PARSER_RELEASE}"
 DEFAULT_MAX_TOKENS = 450
 DEFAULT_OVERLAP_TOKENS = 50
 DEFAULT_MIN_TOKENS = 10

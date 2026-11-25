@@ -53,6 +53,11 @@ def test_retrieval_depths_match_addendum_b9() -> None:
     assert (full.rerank_top_k, full.return_top_k) == (100, 30)
 
 
+def test_fast_profile_llm_and_e4_caps_match_addendum_3() -> None:
+    fast = PROFILES["fast"]
+    assert fast.max_llm_calls == 400 and fast.e4_chunks_per_paper == 12
+
+
 def test_profile_selected_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GAPTRACE_PROFILE", "full")
     assert make_settings().depth.name == "full"

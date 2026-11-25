@@ -62,9 +62,10 @@ def insert(session: Session, record: BaseContract) -> bool:
     return session.execute(stmt).first() is not None
 
 
-def insert_many(session: Session, records: Iterable[BaseContract],
-                batch_size: int = 500) -> int:
-    """Insert records in batches per contract type; returns how many rows were new."""
+def insert_many(session: Session, records: Iterable[BaseContract], batch_size: int = 500,
+                extra_values: dict[str, Any] | None = None) -> int:
+    """Insert records in batches per contract type; returns how many rows were new.
+    `extra_values` fills non-contract columns (e.g. chunks.parser_version) on every row."""
     by_type: dict[type[BaseContract], list[BaseContract]] = {}
     for record in records:
         check_provenance(record)
@@ -74,7 +75,8 @@ def insert_many(session: Session, records: Iterable[BaseContract],
         model = model_for(contract_type)
         primary_key = list(inspect(model).primary_key)
         for start in range(0, len(group), batch_size):
-            rows = [_row_values(r) for r in group[start:start + batch_size]]
+            rows = [{**_row_values(r), **(extra_values or {})}
+                    for r in group[start:start + batch_size]]
             stmt = (pg_insert(model).values(rows).on_conflict_do_nothing()
                     .returning(*primary_key))
             inserted += len(session.execute(stmt).all())

@@ -128,3 +128,39 @@ def test_post_json_is_cached_by_body(tmp_path: Path) -> None:
     http.post_json("https://api.example.org/batch", {"ids": ["a"]})
     http.post_json("https://api.example.org/batch", {"ids": ["b"]})
     assert bodies == [{"ids": ["a"]}, {"ids": ["b"]}]
+
+
+def test_a_retry_after_beyond_the_cap_fails_fast_without_waiting(tmp_path: Path) -> None:
+    """A daily budget that resets in hours (OpenAlex without a key) must not be retried with
+    capped sleeps: that hangs a build for the full retry budget (D-110)."""
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(429, json={"error": "Rate limit exceeded",
+                                         "reason": "daily_budget", "retryAfter": 17749})
+
+    rec = Recorder()
+    http = make(tmp_path, handler, rec)
+    with pytest.raises(HttpError) as info:
+        http.get_json("https://api.example.org/x")
+    assert info.value.status == 429 and "17749" in str(info.value)
+    assert rec.sleeps == [] and len(calls) == 1
+
+
+def test_an_offline_host_serves_cached_responses_and_never_sends_requests(
+        tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        return httpx.Response(200, json={"ok": 1})
+
+    http = make(tmp_path, handler, Recorder())
+    http.get_json("https://api.example.org/works", params={"q": "cached"})
+    http.offline_hosts.add("api.example.org")
+    assert http.get_json("https://api.example.org/works", params={"q": "cached"}).from_cache
+    with pytest.raises(HttpError) as info:
+        http.get_json("https://api.example.org/works", params={"q": "new"})
+    assert info.value.status is None and "offline" in str(info.value)
+    assert len(calls) == 1

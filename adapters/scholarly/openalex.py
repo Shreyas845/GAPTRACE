@@ -89,6 +89,7 @@ class OpenAlexClient:
         self.base_url = base_url.rstrip("/")
         self.contact_email = contact_email
         self.api_key = api_key
+        self.truncated_queries = 0
 
     def _params(self, extra: dict[str, Any]) -> dict[str, Any]:
         params = dict(extra)
@@ -98,21 +99,43 @@ class OpenAlexClient:
             params["api_key"] = self.api_key
         return params
 
-    def search(self, query: str, *, year: int | None = None,
-               limit: int = 25) -> list[ScholarlyPaper]:
+    def _pages(self, base: dict[str, Any], limit: int) -> list[ScholarlyPaper]:
+        """Cursor paging with an API key. Without one OpenAlex refuses cursor pages after the
+        first (HTTP 401), so a single page of at most 200 is fetched and any shortfall is
+        counted in `truncated_queries` (D-100)."""
         papers: list[ScholarlyPaper] = []
+        if not self.api_key:
+            params = {**base, "per-page": min(MAX_PER_PAGE, limit)}
+            body = self.http.get_json(f"{self.base_url}/works", params=self._params(params),
+                                      secret_params=("api_key",)).data
+            papers = [parse_work(w) for w in body.get("results") or []]
+            total = int((body.get("meta") or {}).get("count") or len(papers))
+            if limit > len(papers) and total > len(papers):
+                self.truncated_queries += 1
+            return papers[:limit]
         cursor: str | None = "*"
         while cursor and len(papers) < limit:
-            params = {"search": query, "per-page": min(MAX_PER_PAGE, limit - len(papers)),
-                      "cursor": cursor, "select": SELECT}
-            if year is not None:
-                params["filter"] = f"publication_year:{year}"
+            params = {**base, "per-page": min(MAX_PER_PAGE, limit - len(papers)),
+                      "cursor": cursor}
             body = self.http.get_json(f"{self.base_url}/works", params=self._params(params),
                                       secret_params=("api_key",)).data
             results = body.get("results") or []
             papers += [parse_work(w) for w in results]
             cursor = (body.get("meta") or {}).get("next_cursor") if results else None
         return papers[:limit]
+
+    def search(self, query: str, *, year: int | None = None,
+               limit: int = 25) -> list[ScholarlyPaper]:
+        base: dict[str, Any] = {"search": query, "select": SELECT}
+        if year is not None:
+            base["filter"] = f"publication_year:{year}"
+        return self._pages(base, limit)
+
+    def citing_works(self, openalex_id: str, *, limit: int) -> list[ScholarlyPaper]:
+        """Works that cite `openalex_id` (filter cites:), most-cited first. OpenAlex has no
+        citation contexts."""
+        return self._pages({"filter": f"cites:{openalex_id}", "sort": "cited_by_count:desc",
+                            "select": SELECT}, limit)
 
     def work_by_doi(self, doi: str) -> ScholarlyPaper | None:
         normalized = normalize_doi(doi)

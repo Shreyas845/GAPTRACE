@@ -22,16 +22,18 @@ EARLIEST_PLAUSIBLE_YEAR = 1900
 
 
 def assess_citing_date(publication_date: str | None, year: int | None, cited_date: date | None,
-                       today: date) -> tuple[date | None, str | None, bool, str | None]:
+                       today: date, *, exact_source: str = "semantic_scholar.publicationDate",
+                       year_source: str = "semantic_scholar.year",
+                       ) -> tuple[date | None, str | None, bool, str | None]:
     """Date, date source, date_suspect and a note for a citing paper (B5).
 
     A year-only date becomes 31 December, the latest possible day, so an imprecise date
     can never place a paper inside an earlier as-of window.
     """
     if publication_date:
-        when, source = date.fromisoformat(publication_date), "semantic_scholar.publicationDate"
+        when, source = date.fromisoformat(publication_date), exact_source
     elif year:
-        when, source = date(year, 12, 31), "semantic_scholar.year"
+        when, source = date(year, 12, 31), year_source
     else:
         return None, None, True, "no date"
     if when > today:

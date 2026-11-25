@@ -18,6 +18,8 @@ class EngineContext:
     corpus_snapshot_id: str
     clock: Callable[[], datetime] = utc_now
 
-    def prov(self, engine: str, version: str) -> dict[str, Any]:
+    def prov(self, engine: str, version: str, *, stub: bool = False) -> dict[str, Any]:
+        """Provenance fields. Output of a stub engine is always flagged is_mock, even in a run
+        whose other engines are real, so it can never reach a report or an evaluation."""
         return stamp(run_id=self.run_id, producer=producer_name(engine, version),
-                     is_mock=self.is_mock, now=self.clock())
+                     is_mock=self.is_mock or stub, now=self.clock())

@@ -9,6 +9,12 @@ domains:
       - vehicle routing deep learning logistics
       - supplier risk prediction machine learning
       - supply chain disruption prediction
+      # Addendum 3 A2: machine-learning-flavoured queries that favour arXiv-hosted work
+      - deep learning demand forecasting
+      - reinforcement learning inventory replenishment
+      - neural vehicle routing
+      - graph neural networks supply chain
+      - large language models supply chain
   nlp:
     label: Retrieval-augmented and efficient language models
     queries:

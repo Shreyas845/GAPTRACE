@@ -146,6 +146,115 @@ def make_iclr_style_pdf() -> bytes:
     return data
 
 
+Placed = tuple[str, float, str, tuple[float, float]]  # text, size, font, (x, y baseline)
+
+
+def make_layout_pdf(page_one: list[Placed], body_pages: int = 2,
+                    body_heading: str = "2 METHOD") -> bytes:
+    """Page 1 laid out line by line from `page_one`, then `body_pages` pages of numbered
+    body text, so length and section checks pass and only page 1 varies between tests."""
+    doc = pymupdf.open()
+    page = doc.new_page(width=PAGE_W, height=PAGE_H)
+    for text, size, font, (x, y) in page_one:
+        page.insert_text((x, y), text, fontsize=size, fontname=font)
+    for n in range(body_pages):
+        page = doc.new_page(width=PAGE_W, height=PAGE_H)
+        page.insert_text((50, 70), body_heading if n == 0 else f"{n + 2} RESULTS",
+                         fontsize=HEADING, fontname="hebo")
+        page.insert_textbox(pymupdf.Rect(50, 85, 545, 780), LOREM * 14, fontsize=BODY)
+    data: bytes = doc.tobytes()
+    doc.close()
+    return data
+
+
+def prose_lines(text: str, y: float, x: float = 50.0, width: int = 95,
+                size: float = BODY) -> list[Placed]:
+    words, lines, line = text.split(), [], ""
+    for word in words:
+        if len(line) + len(word) + 1 > width:
+            lines.append(line)
+            line = word
+        else:
+            line = f"{line} {word}".strip()
+    lines.append(line)
+    return [(ln, size, "helv", (x, y + i * (size + 2.5))) for i, ln in enumerate(lines)]
+
+
+ABSTRACT_TEXT = ("We study how learned replenishment policies behave in multi-echelon supply "
+                 "chains with stochastic lead times and report cost reductions against base "
+                 "stock policies on three benchmark networks with real demand traces. ") * 2
+
+
+def make_dash_abstract_pdf() -> bytes:
+    """Bold author lines (often read as headings) followed by 'Abstract--- ...' inline."""
+    page_one: list[Placed] = [
+        ("A Fixture Survey of Forecasting Methods", TITLE, "hebo", (50, 80)),
+        ("K. Fixture, J. Example, and S. Sample Author", 12, "hebo", (50, 110)),
+        ("and A. Further Fixture Author", 12, "hebo", (50, 128)),
+        *prose_lines("Abstract--- " + ABSTRACT_TEXT, 160),
+        ("Keywords--- Supply chain, forecasting", BODY, "helv", (50, 260)),
+        ("I. INTRODUCTION", BODY, "helv", (50, 300)),
+        *prose_lines(LOREM * 3, 320),
+    ]
+    return make_layout_pdf(page_one, body_heading="II. METHOD")
+
+
+def make_elsevier_abstract_pdf() -> bytes:
+    """Letter-spaced 'a r t i c l e i n f o' and 'a b s t r a c t' labels."""
+    page_one: list[Placed] = [
+        ("Fixture Journal of Operations 12 (2022) 1-12", 8, "helv", (50, 50)),
+        ("Deep fixture learning for inventory control", TITLE, "hebo", (50, 100)),
+        ("Fixture Author a, Second Fixture b", 10, "helv", (50, 125)),
+        ("a r t i c l e   i n f o", 8, "helv", (50, 160)),
+        ("a b s t r a c t", 8, "helv", (310, 160)),
+        ("Article history: Received 16 May 2020", 7, "helv", (50, 180)),
+        *prose_lines(ABSTRACT_TEXT, 180, x=310, width=48),
+    ]
+    return make_layout_pdf(page_one, body_heading="1. Introduction")
+
+
+def make_ieee_pdf() -> bytes:
+    """IEEE style: inline 'Abstract—', a non-bold capitals 'I. INTRODUCTION' heading and a
+    large drop cap that must not become a heading."""
+    page_one: list[Placed] = [
+        ("Deep Fixture Learning for Vehicle Routing", TITLE, "hebo", (50, 80)),
+        ("Fixture Author One, Fixture Author Two", 10, "helv", (50, 105)),
+        *prose_lines("Abstract—" + ABSTRACT_TEXT, 140),
+        ("I. INTRODUCTION", BODY, "helv", (230, 260)),
+        ("E", 22, "helv", (50, 300)),
+        *prose_lines("LECTRIC vehicles are routed by fixture policies. " + LOREM * 3, 290,
+                     x=70, width=85),
+    ]
+    return make_layout_pdf(page_one, body_heading="II. METHOD")
+
+
+def make_unlabelled_abstract_pdf() -> bytes:
+    """No 'Abstract' label: a prose paragraph after a copyright notice, before Introduction."""
+    page_one: list[Placed] = [
+        ("Research Article", 12, "helv", (50, 60)),
+        ("An Improved Fixture Demand Forecasting Model", TITLE, "hebo", (50, 95)),
+        ("Fixture Author One,1 Fixture Author Two2", 10, "helv", (50, 120)),
+        ("1Department of Fixture Engineering, Example University", 8, "helv", (50, 138)),
+        ("Copyright 2019 Fixture Author et al. This is an open access article distributed "
+         "under the Creative Commons Attribution License.", 7, "helv", (50, 160)),
+        *prose_lines(ABSTRACT_TEXT, 185),
+        ("1. Introduction", HEADING, "hebo", (50, 300)),
+        *prose_lines(LOREM * 3, 320),
+    ]
+    return make_layout_pdf(page_one)
+
+
+def make_no_abstract_chapter_pdf() -> bytes:
+    """A book chapter that starts directly with the introduction: no abstract at all."""
+    page_one: list[Placed] = [
+        ("Multi-Echelon Fixture Optimization", TITLE, "hebo", (50, 80)),
+        ("Fixture Author One and Fixture Author Two", 10, "helv", (50, 105)),
+        ("1 Introduction", HEADING, "hebo", (50, 140)),
+        *prose_lines(LOREM * 4, 160),
+    ]
+    return make_layout_pdf(page_one)
+
+
 def make_two_column_probe() -> bytes:
     """A single page where the right column starts higher than the left column ends."""
     doc = pymupdf.open()

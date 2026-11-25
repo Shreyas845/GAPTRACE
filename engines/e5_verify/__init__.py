@@ -49,5 +49,5 @@ def verify_gaps(ctx: EngineContext, round_: int, gaps: Sequence[GapObject],
             gap_id=gap.gap_id, as_of=ctx.as_of, status=status, invalid_at_source=False,
             assessment_ids=[assessment_id(a) for a in gap_assessments], search_rounds=round_,
             coverage_notes=notes, rule_version=aggregate.RULE_VERSION,
-            **ctx.prov(ENGINE, VERSION)))
+            **ctx.prov(ENGINE, VERSION, stub=True)))
     return assessments, verdicts

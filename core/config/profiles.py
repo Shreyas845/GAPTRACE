@@ -25,6 +25,10 @@ class DepthProfile(BaseModel):
     retrieval_candidates: int
     rerank_top_k: int
     return_top_k: int
+    max_llm_calls: int
+    e4_papers_per_role: int
+    e4_chunks_per_paper: int
+    e4_candidates_per_paper: int
 
 
 _EXTRA_CALL_PRIORITY = (
@@ -51,6 +55,10 @@ PROFILES: dict[str, DepthProfile] = {
         retrieval_candidates=200,
         rerank_top_k=50,
         return_top_k=20,
+        max_llm_calls=400,
+        e4_papers_per_role=8,
+        e4_chunks_per_paper=12,
+        e4_candidates_per_paper=8,
     ),
     "full": DepthProfile(
         name="full",
@@ -68,5 +76,9 @@ PROFILES: dict[str, DepthProfile] = {
         retrieval_candidates=300,
         rerank_top_k=100,
         return_top_k=30,
+        max_llm_calls=1500,
+        e4_papers_per_role=20,
+        e4_chunks_per_paper=24,
+        e4_candidates_per_paper=12,
     ),
 }

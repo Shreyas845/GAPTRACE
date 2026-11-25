@@ -64,18 +64,24 @@ def _domain(idea: IdeaProfile) -> str | None:
     return idea.domain_labels[0].label if idea.domain_labels else None
 
 
-def discover(ctx: EngineContext, idea: IdeaProfile, retriever: Retriever) -> Corpus:
+def discover(ctx: EngineContext, idea: IdeaProfile, retriever: Retriever,
+             queries: Sequence[str] = ()) -> Corpus:
+    """Each claim's text and each E1 search query retrieve COMPETITOR candidates; each
+    claim's text plus GAP_QUERY_SUFFIX retrieves GAP_SOURCE candidates."""
     out = Corpus()
     have: set[tuple[str, str]] = set()
     filters = SearchFilters(as_of=ctx.as_of, domain=_domain(idea))
+    searches: list[tuple[Role, str, str]] = []
     for claim in idea.claims:
-        for role, query in ((Role.COMPETITOR, claim.text),
-                            (Role.GAP_SOURCE, f"{claim.text} {GAP_QUERY_SUFFIX}")):
-            found = retriever.search(ctx, query, filters)
-            out.absorb(found)
-            for rank, pid in enumerate(dict.fromkeys(h.paper_id for h in found.hits), start=1):
-                _add_role(ctx, out, have, pid, role,
-                          f"retrieved for claim {claim.claim_id} at paper rank {rank}")
+        searches += [(Role.COMPETITOR, claim.text, f"claim {claim.claim_id}"),
+                     (Role.GAP_SOURCE, f"{claim.text} {GAP_QUERY_SUFFIX}",
+                      f"claim {claim.claim_id}")]
+    searches += [(Role.COMPETITOR, q, f"E1 query {q!r}") for q in queries]
+    for role, query, origin in searches:
+        found = retriever.search(ctx, query, filters)
+        out.absorb(found)
+        for rank, pid in enumerate(dict.fromkeys(h.paper_id for h in found.hits), start=1):
+            _add_role(ctx, out, have, pid, role, f"retrieved for {origin} at paper rank {rank}")
     return out
 
 

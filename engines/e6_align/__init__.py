@@ -56,5 +56,5 @@ def assess_claims(ctx: EngineContext, idea: IdeaProfile, gaps: Sequence[GapObjec
             closest_work_ids=closest,
             search_scope=(f"{len(competitor_papers)} competitor paper(s) and {len(gaps)} gap(s) "
                           f"in corpus {ctx.corpus_snapshot_id} up to {ctx.as_of}"),
-            **ctx.prov(ENGINE, VERSION)))
+            **ctx.prov(ENGINE, VERSION, stub=True)))
     return out

@@ -45,6 +45,13 @@ class MockRetriever:
         self._records: dict[str, tuple[PaperRecord, Document, list[Chunk]]] = {}
         self._emitted: set[str] = set()
         self._by_pid: dict[str, ScholarlyPaper] = {}
+        self._texts: dict[str, str] = {}
+
+    def paper_chunks(self, paper_id: str) -> list[Chunk]:
+        return list(self._records[paper_id][2]) if paper_id in self._records else []
+
+    def canonical_text(self, document_id: str) -> str | None:
+        return self._texts.get(document_id)
 
     def _paper_id(self, sp: ScholarlyPaper) -> str:
         year = sp.published_date.year if sp.published_date else None
@@ -57,8 +64,10 @@ class MockRetriever:
         self._by_pid[pid] = sp
         prov = ctx.prov(ENGINE, VERSION)
         sections = self.source.fetch_full_text(sp) or []
-        raw = "\n\n".join(s.text for s in sections).encode("utf-8")
+        text = "\n\n".join(s.text for s in sections)
+        raw = text.encode("utf-8")
         did = document_id(raw)
+        self._texts[did] = text
         paper = PaperRecord(paper_id=pid, doi=sp.doi, arxiv_id=sp.arxiv_id, title=sp.title,
                             authors=sp.authors, venue=sp.venue, published_date=sp.published_date,
                             date_source=sp.date_source, **prov)

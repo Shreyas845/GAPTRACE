@@ -1,4 +1,4 @@
-"""The LangGraph workflow on mocks, without the database."""
+﻿"""The LangGraph workflow on mocks, without the database."""
 
 from datetime import date
 from pathlib import Path
@@ -72,3 +72,30 @@ def test_e6_and_e7_both_run_on_every_claim(tmp_path: Path) -> None:
     assessed = {r.claim_id for r in outcome.records if isinstance(r, ClaimAssessment)}
     feasible = {r.claim_id for r in outcome.records if isinstance(r, FeasibilityProfile)}
     assert claims and assessed == claims and feasible == claims
+
+
+def test_e1_and_e4_run_through_the_llm_client_and_quotes_verify(tmp_path: Path) -> None:
+    """F1: E1 -> E2 -> E4 (GAP_SOURCE, COMPETITOR) go through the (mock) LLM client; every
+    stored quote equals the canonical text at its offsets, and the summary records it."""
+    from contracts import EvidenceRecord
+
+    outcome = run(tmp_path)
+    summary = outcome.summary
+    assert summary["e1"]["method"] == "llm"
+    assert 1 <= len(summary["e1"]["queries"]) <= 6
+    assert summary["e4"]["verification_rate"] == 1.0
+    assert summary["e4"]["stored"] > 0
+    assert "e1_formalize" in summary["prompt_versions"]
+    assert "e4_gap_source" in summary["prompt_versions"]
+    assert summary["llm_calls"]["mock"]["calls"] >= 2
+    llm_evidence = [r for r in outcome.records if isinstance(r, EvidenceRecord)
+                    and r.extractor_version.startswith("e4-")
+                    and not r.extractor_version.startswith("e4-cues")]
+    assert llm_evidence and all(r.quote_verified for r in llm_evidence)
+    assert "papers_by_year" in summary["landscape"]
+
+
+def test_real_llm_needs_a_snapshot(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="needs --snapshot"):
+        run_pipeline(idea_text="x", as_of=date(2026, 12, 1), profile="fast",
+                     runs_dir=tmp_path, store_db=False, real_llm=True)

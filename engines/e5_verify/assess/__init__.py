@@ -45,4 +45,4 @@ def assess_condition(ctx: EngineContext, condition: ClosureCondition,
         nli_scores={e.evidence_id: round(s.entailment, 6)
                     for e, s in zip(candidates, scores, strict=True)},
         reason_codes=decision.reason_codes, rule_version=RULE_VERSION,
-        **ctx.prov(ENGINE, VERSION))
+        **ctx.prov(ENGINE, VERSION, stub=True))

@@ -1,0 +1,31 @@
+"""Provider roles and privacy routing (Addendum 3 C4, C5)."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
+from typing import Literal
+
+Role = Literal["bulk", "long_public", "fallback", "second_opinion"]
+Sensitivity = Literal["public", "private"]
+
+PRIVATE_FORBIDDEN = frozenset({"google_ai_studio"})
+
+ROLE_ORDER: dict[str, tuple[str, ...]] = {
+    "bulk": ("groq", "cerebras", "openrouter", "google_ai_studio"),
+    "long_public": ("google_ai_studio", "groq", "openrouter", "cerebras"),
+    "fallback": ("openrouter", "groq", "cerebras", "google_ai_studio"),
+    "second_opinion": ("openrouter", "google_ai_studio", "groq", "cerebras"),
+}
+
+
+def provider_order(role: str, sensitivity: str, *, available: Sequence[str],
+                   exclude: Iterable[str] = ()) -> list[str]:
+    """Providers to try, in order. Private prompts (they contain the user's idea) never go
+    to Google AI Studio; `exclude` removes e.g. the first answer's provider for a second
+    opinion. Providers not listed for the role keep their configured order at the end."""
+    if sensitivity not in ("public", "private"):
+        raise ValueError(f"unknown sensitivity {sensitivity!r}")
+    banned = set(exclude) | (PRIVATE_FORBIDDEN if sensitivity == "private" else set())
+    preferred = [p for p in ROLE_ORDER[role] if p in available]
+    rest = [p for p in available if p not in preferred]
+    return [p for p in preferred + rest if p not in banned]

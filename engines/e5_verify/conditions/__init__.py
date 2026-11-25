@@ -19,7 +19,7 @@ def draft_and_freeze(ctx: EngineContext, gaps: Sequence[GapObject]) -> list[Clos
     for gap in gaps:
         text = (f"A study made available after {gap.t0} reports a measured result that "
                 f"resolves the limitation recorded in gap {gap.gap_id}.")
-        prov = ctx.prov(ENGINE, VERSION)
+        prov = ctx.prov(ENGINE, VERSION, stub=True)
         conditions.append(ClosureCondition(
             condition_id=condition_id(gap.gap_id, text, CONDITION_VERSION), gap_id=gap.gap_id,
             text=text, scope="as stated in the source paper", metric="any reported metric",

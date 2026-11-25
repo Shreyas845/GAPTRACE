@@ -152,6 +152,8 @@ class ChunkRow(ProvenanceMixin, Base):
     text: Mapped[str] = mapped_column(Text, nullable=False)
     chunker_version: Mapped[str] = mapped_column(String(32), nullable=False)
     embedding: Mapped[Any | None] = mapped_column(Vector(EMBEDDING_DIM))
+    # Not a contract field: which parse of the document (document_texts) the offsets index.
+    parser_version: Mapped[str | None] = mapped_column(String(64))
 
     __table_args__ = (
         Index("ix_chunks_embedding_hnsw", "embedding", postgresql_using="hnsw",
@@ -330,12 +332,27 @@ class DocumentTextRow(ProvenanceMixin, Base):
     __append_only__ = True
 
     document_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    parser_version: Mapped[str] = mapped_column(String(64), primary_key=True)
     text: Mapped[str] = mapped_column(Text, nullable=False)
     char_count: Mapped[int] = mapped_column(Integer, nullable=False)
     page_count: Mapped[int] = mapped_column(Integer, nullable=False)
     spans: Mapped[list[Any]] = json_list()
     parser: Mapped[str] = mapped_column(String(64), nullable=False)
-    parser_version: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
+class DocumentParseRow(ProvenanceMixin, Base):
+    """Outcome of one parser version on one document (D-096). Documents keep the contract
+    row from their first parse; later parser versions add rows here, never updates."""
+
+    __tablename__ = "document_parses"
+    __append_only__ = True
+
+    document_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    parser_version: Mapped[str] = mapped_column(String(64), primary_key=True)
+    parser: Mapped[str] = mapped_column(String(64), nullable=False)
+    parse_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    has_full_text: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    warnings: Mapped[list[Any]] = json_list()
 
 
 class PaperMetadataRow(ProvenanceMixin, Base):
@@ -390,6 +407,8 @@ class CitationEdgeRow(ProvenanceMixin, Base):
     date_suspect: Mapped[bool] = mapped_column(Boolean, nullable=False)
     date_note: Mapped[str | None] = mapped_column(Text)
     has_contexts: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    contexts_available: Mapped[bool] = mapped_column(Boolean, nullable=False,
+                                                     server_default="true")
     contexts: Mapped[list[Any]] = json_list()
     intents: Mapped[list[Any]] = json_list()
     is_influential: Mapped[bool] = mapped_column(Boolean, nullable=False)
@@ -419,4 +438,5 @@ class SnapshotPaperRow(Base):
     relevance: Mapped[float | None] = mapped_column(Float)
 
 
-IMMUTABLE_INTERNAL_TABLES = frozenset({DocumentTextRow.__tablename__})
+IMMUTABLE_INTERNAL_TABLES = frozenset({DocumentTextRow.__tablename__,
+                                       DocumentParseRow.__tablename__})

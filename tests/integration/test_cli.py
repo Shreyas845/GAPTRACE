@@ -68,3 +68,28 @@ def test_cli_stores_every_contract_in_the_database(
                             .where(table.c.run_id == run_id))
             assert n, f"no {table} rows for {run_id}"
     engine.dispose()
+
+
+def test_idea_id_reads_the_idea_text_from_a_dev_ideas_file(tmp_path: Path) -> None:
+    """Synthetic dev file (never the real gold set); --idea-id reads it without writing."""
+    import csv
+
+    import typer
+
+    from orchestration.cli import _idea_text
+
+    text = "A synthetic idea. It has a method. It is tested on a benchmark."
+    path = tmp_path / "ideas_synthetic.csv"
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["idea_id", "labeler", "domain", "idea_text", "idea_type",
+                         "anticipating_paper_id", "target_row_id", "notes"])
+        writer.writerow(["SY-I01", "synthetic", "nlp", text,
+                         "ANTICIPATED", "arXiv:2005.11401", "", "synthetic fixture"])
+    before = path.read_bytes()
+    assert _idea_text(None, "SY-I01", tmp_path) == text
+    assert path.read_bytes() == before
+    with pytest.raises(typer.BadParameter):
+        _idea_text(None, "SY-I99", tmp_path)
+    with pytest.raises(typer.BadParameter):
+        _idea_text(None, None, tmp_path)

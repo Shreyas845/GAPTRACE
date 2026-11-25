@@ -24,8 +24,11 @@ def _norm_doi(doi: str) -> str:
 
 class FakeScholarlyApi:
     def __init__(self, pdfs: dict[str, bytes] | None = None,
-                 openalex_works: list[dict[str, Any]] | None = None) -> None:
+                 openalex_works: list[dict[str, Any]] | None = None,
+                 s2_rate_limited: bool = False) -> None:
         self.openalex = openalex_works or _load("openalex_works.json")["results"]
+        self.openalex_citers = _load("openalex_citers_w1.json")["results"]
+        self.s2_rate_limited = s2_rate_limited
         self.s2_search = _load("s2_search.json")["data"]
         self.s2_citations = _load("s2_citations_w1.json")["data"]
         self.crossref = {k: v for k, v in _load("crossref_works.json").items()
@@ -69,6 +72,12 @@ class FakeScholarlyApi:
                 if work["doi"] and _norm_doi(work["doi"]) == doi:
                     return httpx.Response(200, json=work)
             return httpx.Response(404, json={"error": "not found"})
+        if path == "/works" and request.url.params.get("filter", "").startswith("cites:"):
+            cited = request.url.params["filter"].removeprefix("cites:")
+            works = self.openalex_citers if cited == "W9000000001" else []
+            per_page = int(request.url.params.get("per-page", "25"))
+            return httpx.Response(200, json={"meta": {"count": len(works), "next_cursor": None},
+                                             "results": works[:per_page]})
         if path == "/works":
             year_filter = request.url.params.get("filter", "")
             works = self.openalex
@@ -82,6 +91,8 @@ class FakeScholarlyApi:
         return httpx.Response(404)
 
     def _s2(self, request: httpx.Request, path: str) -> httpx.Response:
+        if self.s2_rate_limited:
+            return httpx.Response(429, json={"message": "Too Many Requests"})
         if path == "/graph/v1/paper/search":
             year = request.url.params.get("year")
             papers = [p for p in self.s2_search if year is None or str(p["year"]) == year]

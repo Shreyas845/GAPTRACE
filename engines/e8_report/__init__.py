@@ -87,5 +87,5 @@ def build_report(ctx: EngineContext, records: Sequence[BaseContract],
             {"title": "Export", "items": [{"allowed": allowed, "message": message}]},
         ],
         citation_checks=citation_checks, wording_violations=violations,
-        export_paths=[], **ctx.prov(ENGINE, VERSION))
+        export_paths=[], **ctx.prov(ENGINE, VERSION, stub=True))
     return ReportResult(report, allowed, message)

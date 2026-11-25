@@ -27,6 +27,10 @@ class RunState(TypedDict, total=False):
     run: RunContext
     idea_text: str
     idea: IdeaProfile
+    e1_queries: list[str]
+    e1_method: str
+    e1_failure: str | None
+    e4_stats: dict[str, Any]
     papers: dict[str, PaperRecord]
     roles: list[PaperRole]
     documents: dict[str, Document]

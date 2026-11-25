@@ -41,7 +41,7 @@ def make_idea_profile() -> IdeaProfile:
         constraints={"compute": "one 8 GB GPU"},
         claims=[{"claim_id": "CL-1", "text": "Compression keeps accuracy.", "facets": ["rag"]}],
         target_problems=["long-context cost"],
-        domain_labels=[{"label": "retrieval_augmented_llms", "confidence": 0.9}],
+        domain_labels=[{"label": "nlp", "confidence": 0.9}],
         ambiguity_flags=["no dataset named"], **prov("e1_idea"))
 
 

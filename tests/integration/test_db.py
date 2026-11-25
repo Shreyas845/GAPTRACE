@@ -22,7 +22,7 @@ EXPECTED_TABLES = {
     "closure_conditions", "condition_assessments", "gap_verdicts", "claim_assessments",
     "feasibility_profiles", "reports",
     "document_texts", "paper_metadata", "pdf_acquisitions", "citation_edges", "snapshots",
-    "snapshot_papers",
+    "snapshot_papers", "document_parses",
 }
 
 
@@ -61,6 +61,27 @@ def test_canonical_text_is_immutable(session: Session) -> None:
         with pytest.raises(DBAPIError, match="append-only"):
             with session.begin_nested():
                 session.execute(text(statement))
+
+
+def test_a_second_parser_version_adds_a_row_and_parse_rows_are_immutable(
+        session: Session) -> None:
+    for version in ("0.2", "0.3"):
+        session.execute(text(
+            "INSERT INTO document_texts (document_id, parser_version, text, char_count, "
+            f"page_count, spans, parser, run_id, producer, created_at, is_mock) VALUES "
+            f"('D-two', '{version}', 'text {version}', 8, 1, '[]', 'p', '{RUN_ID}', "
+            "'e2_corpus@0.3.0', now(), true)"))
+        session.execute(text(
+            "INSERT INTO document_parses (document_id, parser_version, parser, parse_status, "
+            f"has_full_text, warnings, run_id, producer, created_at, is_mock) VALUES ('D-two', "
+            f"'{version}', 'p', 'ok', true, '[]', '{RUN_ID}', 'e2_corpus@0.3.0', now(), true)"))
+    texts = session.scalars(text(
+        "SELECT text FROM document_texts WHERE document_id = 'D-two' ORDER BY parser_version"))
+    assert list(texts) == ["text 0.2", "text 0.3"]
+    with pytest.raises(DBAPIError, match="append-only"):
+        with session.begin_nested():
+            session.execute(text("UPDATE document_parses SET parse_status = 'failed' "
+                                 "WHERE document_id = 'D-two'"))
 
 
 def test_migration_matches_models(engine: Engine) -> None:

@@ -1,3 +1,5 @@
+from typing import Any
+
 import pytest
 
 from engines.e2_corpus.chunking import CHUNKER_VERSION, chunk_document, count_tokens
@@ -11,9 +13,14 @@ from engines.e2_corpus.parse import (
 )
 from tests.fakes.pdfs import (
     make_bad_pdf,
+    make_dash_abstract_pdf,
+    make_elsevier_abstract_pdf,
     make_iclr_style_pdf,
+    make_ieee_pdf,
+    make_no_abstract_chapter_pdf,
     make_paper_pdf,
     make_two_column_probe,
+    make_unlabelled_abstract_pdf,
     paragraph,
 )
 
@@ -107,6 +114,47 @@ def test_title_spanning_several_blocks_is_joined() -> None:
     titles = _title_blocks(blocks, body_size=9.0, page_height=842.0)
     assert [b.text for b in titles] == ["FIXTURE: EFFICIENT CONTEXT WINDOWS FOR",
                                         "LARGE LANGUAGE MODELS"]
+
+
+def _abstract_text(doc: Any) -> str:
+    return " ".join(doc.canonical_text[s.start:s.end] for s in doc.spans
+                    if s.section == "Abstract" and s.kind == "body")
+
+
+def test_dash_abstract_after_bold_author_lines() -> None:
+    doc = parse_pdf(make_dash_abstract_pdf())
+    assert doc.status == "ok", doc.warnings
+    assert "replenishment policies" in _abstract_text(doc)
+    headings = [s.section for s in doc.spans if s.kind == "heading"]
+    assert not any("Fixture" in h for h in headings if h)  # author lines are not headings
+    assert "I. INTRODUCTION" in headings
+
+
+def test_elsevier_letter_spaced_abstract_label() -> None:
+    doc = parse_pdf(make_elsevier_abstract_pdf())
+    assert doc.status == "ok", doc.warnings
+    assert "replenishment policies" in " ".join(_abstract_text(doc).split())
+
+
+def test_ieee_capitals_heading_and_drop_cap() -> None:
+    doc = parse_pdf(make_ieee_pdf())
+    assert doc.status == "ok", doc.warnings
+    headings = [s.section for s in doc.spans if s.kind == "heading"]
+    assert "I. INTRODUCTION" in headings and "E" not in headings
+    assert "replenishment policies" in _abstract_text(doc)
+
+
+def test_unlabelled_abstract_is_inferred_and_flagged() -> None:
+    doc = parse_pdf(make_unlabelled_abstract_pdf())
+    assert doc.status == "ok", doc.warnings
+    assert "abstract_inferred" in doc.warnings
+    abstract = _abstract_text(doc)
+    assert "replenishment policies" in abstract and "Copyright" not in abstract
+
+
+def test_document_without_any_abstract_stays_quarantined() -> None:
+    doc = parse_pdf(make_no_abstract_chapter_pdf())
+    assert doc.status == "quarantined" and "abstract_missing" in doc.warnings
 
 
 def test_nul_characters_are_removed_before_canonical_text() -> None:

@@ -1,6 +1,8 @@
 from datetime import date
 from pathlib import Path
 
+import pytest
+
 from adapters.http_client import CachedHttp
 from adapters.scholarly.crossref import CrossrefClient
 from adapters.scholarly.ids import extract_arxiv_id, normalize_doi, normalize_title
@@ -71,6 +73,33 @@ def test_openalex_lookup_by_arxiv_and_missing(tmp_path: Path) -> None:
     found = client.work_by_arxiv("2109.00004")
     assert found is not None and found.openalex_id == "W9000000004"
     assert client.work_by_doi("10.0000/does.not.exist") is None
+
+
+def test_openalex_without_key_fetches_one_page_and_counts_truncation(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from adapters.scholarly import openalex
+
+    monkeypatch.setattr(openalex, "MAX_PER_PAGE", 2)  # one page holds 2 of the 3 citers
+    api = FakeScholarlyApi()
+    client = OpenAlexClient(http_for(api, tmp_path))
+    works = client.citing_works("W9000000001", limit=10)
+    assert len(works) == 2 and len(api.requests) == 1
+    assert "cursor" not in api.requests[0].url.params
+    assert client.truncated_queries == 1
+
+
+def test_openalex_with_key_uses_cursor_paging(tmp_path: Path) -> None:
+    api = FakeScholarlyApi()
+    OpenAlexClient(http_for(api, tmp_path), api_key="k").citing_works("W9000000001", limit=10)
+    assert api.requests[0].url.params["cursor"] == "*"
+
+
+def test_openalex_citing_works_uses_the_cites_filter(tmp_path: Path) -> None:
+    api = FakeScholarlyApi()
+    works = OpenAlexClient(http_for(api, tmp_path)).citing_works("W9000000001", limit=10)
+    assert [w.openalex_id for w in works] == ["W9100000001", "W9100000002", "W9100000003"]
+    assert api.requests[0].url.params["filter"] == "cites:W9000000001"
+    assert works[1].arxiv_id == "2108.00022"
 
 
 def test_semantic_scholar_search_and_key_header(tmp_path: Path) -> None:

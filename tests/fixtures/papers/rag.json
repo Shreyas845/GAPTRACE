@@ -1,5 +1,5 @@
 {
-  "domain": "retrieval_augmented_llms",
+  "domain": "nlp",
   "note": "Synthetic fixture papers for offline tests. These are NOT real publications: titles, authors, DOIs and text are invented, and every record built from them is marked is_mock=true.",
   "papers": [
     {

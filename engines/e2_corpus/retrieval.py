@@ -24,6 +24,7 @@ from core.db import repository
 from core.db.models import (
     ChunkRow,
     CitationEdgeRow,
+    DocumentTextRow,
     PaperMetadataRow,
     PaperRecordRow,
     PaperRoleRow,
@@ -90,6 +91,14 @@ class Retriever(Protocol):
     def citing(self, ctx: EngineContext, paper_id: str, as_of: date, *,
                include_suspect: bool = False) -> CitingSet: ...
 
+    def paper_chunks(self, paper_id: str) -> list[Chunk]:
+        """All indexed chunks of a paper, in document order."""
+        ...
+
+    def canonical_text(self, document_id: str) -> str | None:
+        """The canonical text the paper's chunk offsets index (C3 quote checks)."""
+        ...
+
 
 def available_date(paper: PaperRecord | Any) -> date | None:
     """The as-of filter uses the earliest public version (D-077)."""
@@ -127,17 +136,22 @@ class SnapshotRetriever:
         self.reranker = reranker
         self.query_instruction = query_instruction
         self.targeted_min_score = targeted_min_score
+        self._texts: dict[str, str | None] = {}
         with Session(engine) as session:
             snapshot = session.get(SnapshotRow, snapshot_id)
             if snapshot is None:
                 raise ValueError(f"Unknown snapshot {snapshot_id}")
             self.domain = snapshot.domain
+            self.chunker_version: str | None = (snapshot.manifest or {}).get("chunker_version")
             members = select(SnapshotPaperRow.paper_id).where(
                 SnapshotPaperRow.snapshot_id == snapshot_id)
+            chunk_query = select(ChunkRow.chunk_id, ChunkRow.paper_id, ChunkRow.section).where(
+                ChunkRow.paper_id.in_(members))
+            if self.chunker_version:  # a snapshot reads only the parse it was built from
+                chunk_query = chunk_query.where(ChunkRow.chunker_version == self.chunker_version)
             self.chunks: dict[str, _ChunkMeta] = {
-                cid: _ChunkMeta(pid, section_type(section)) for cid, pid, section in
-                session.execute(select(ChunkRow.chunk_id, ChunkRow.paper_id, ChunkRow.section)
-                                .where(ChunkRow.paper_id.in_(members)))}
+                cid: _ChunkMeta(pid, section_type(section))
+                for cid, pid, section in session.execute(chunk_query)}
             meta = {pid: (suspect, status) for pid, suspect, status in session.execute(
                 select(PaperMetadataRow.paper_id, PaperMetadataRow.date_suspect,
                        PaperMetadataRow.publication_status)
@@ -241,6 +255,31 @@ class SnapshotRetriever:
                              rrf_rank=rrf_rank, rerank_score=score, query_id=qid, **prov)
                 for cid, score, rrf_rank in ranked]
         return self._with_records(hits, [chunks[h.chunk_id] for h in hits])
+
+    def paper_chunks(self, paper_id: str) -> list[Chunk]:
+        ids = [cid for cid, meta in self.chunks.items() if meta.paper_id == paper_id]
+        with Session(self.engine) as session:
+            chunks = repository.load_in(session, Chunk, "chunk_id", ids)
+        return sorted(chunks, key=lambda c: (c.document_id, c.char_start))
+
+    def paper(self, paper_id: str) -> PaperRecord:
+        with Session(self.engine) as session:
+            found = repository.load_in(session, PaperRecord, "paper_id", [paper_id])
+        if not found:
+            raise KeyError(paper_id)
+        return found[0]
+
+    def canonical_text(self, document_id: str) -> str | None:
+        if document_id not in self._texts:
+            with Session(self.engine) as session:
+                version = session.scalar(select(ChunkRow.parser_version).where(
+                    ChunkRow.document_id == document_id,
+                    *([ChunkRow.chunker_version == self.chunker_version]
+                      if self.chunker_version else [])).limit(1))
+                self._texts[document_id] = session.scalar(select(DocumentTextRow.text).where(
+                    DocumentTextRow.document_id == document_id,
+                    DocumentTextRow.parser_version == version)) if version else None
+        return self._texts[document_id]
 
     def _with_records(self, hits: list[RetrievalHit], chunks: Iterable[Chunk]) -> RetrievedSet:
         chunk_map = {c.chunk_id: c for c in chunks}

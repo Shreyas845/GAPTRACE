@@ -36,5 +36,5 @@ def form_gaps(ctx: EngineContext, evidence: Sequence[EvidenceRecord],
             source_paper_ids=[pid], t0=paper.first_version_date or paper.published_date,
             specificity_ok=specific, corroboration_count=len(members), eligible=specific,
             eligibility_reason="specific statement" if specific else "statement too short",
-            version=1, **ctx.prov(ENGINE, VERSION)))
+            version=1, **ctx.prov(ENGINE, VERSION, stub=True)))
     return gaps

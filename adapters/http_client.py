@@ -63,6 +63,16 @@ def _retry_after(response: httpx.Response) -> float | None:
         return max(0.0, (when - datetime.now(UTC)).total_seconds())
 
 
+def _body_retry_after(response: httpx.Response) -> float | None:
+    """Some APIs (OpenAlex) put the wait in the JSON body as retryAfter (seconds)."""
+    try:
+        data = response.json()
+    except ValueError:
+        return None
+    value = data.get("retryAfter") if isinstance(data, dict) else None
+    return float(value) if isinstance(value, int | float) else None
+
+
 class CachedHttp:
     def __init__(self, cache_dir: Path | None, *, client: httpx.Client | None = None,
                  timeout: float = 30.0, max_retries: int = 5, backoff_seconds: float = 2.0,
@@ -79,6 +89,8 @@ class CachedHttp:
         self.sleep = sleep
         self.clock = clock
         self._last_request: dict[str, float] = {}
+        # Hosts answered from the disk cache only: a miss raises without a request (D-114).
+        self.offline_hosts: set[str] = set()
 
     # -- public API -----------------------------------------------------------------------
 
@@ -106,6 +118,8 @@ class CachedHttp:
         key = self._key(method, url, public_params, body)
         if use_cache and (hit := self._cache_get(key)) is not None:
             return JsonResult(hit["body"], hit["status"], True, hit["fetched_at"])
+        if (urlsplit(url).hostname or "") in self.offline_hosts:
+            raise HttpError(url, None, "offline: provider disabled and no cached response")
         response = self._send(method, url, params, body, headers)
         try:
             data = response.json()
@@ -139,6 +153,11 @@ class CachedHttp:
             if response.status_code not in RETRY_STATUSES or attempt == self.max_retries:
                 break
             wait = _retry_after(response)
+            if wait is None:
+                wait = _body_retry_after(response)
+            if wait is not None and wait > MAX_BACKOFF_SECONDS:
+                raise HttpError(url, last_status, f"server asks to retry after {wait:.0f}s, "
+                                f"beyond the {MAX_BACKOFF_SECONDS:.0f}s cap; not waiting")
             delay = wait if wait is not None else self._backoff(attempt)
             self.sleep(min(MAX_BACKOFF_SECONDS, delay))
         raise HttpError(url, last_status, "request failed")

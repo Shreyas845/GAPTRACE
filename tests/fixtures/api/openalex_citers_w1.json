@@ -1,0 +1,47 @@
+{
+  "_synthetic": "Hand-written synthetic fixture in the shape of OpenAlex /works?filter=cites:W9000000001. Not a real API response; every title, author, DOI and ID is invented.",
+  "results": [
+    {
+      "id": "https://openalex.org/W9100000001",
+      "doi": "https://doi.org/10.0000/fixture.citer.001",
+      "title": "Fixture citer with contexts",
+      "publication_year": 2021,
+      "publication_date": "2021-02-01",
+      "type": "article",
+      "authorships": [{"author": {"display_name": "Ivy Context"}}],
+      "primary_location": {"is_oa": false, "landing_page_url": null, "pdf_url": null, "version": "publishedVersion", "source": {"display_name": "Fixture Venue", "type": "journal"}},
+      "locations": [],
+      "best_oa_location": null,
+      "is_retracted": false,
+      "cited_by_count": 5
+    },
+    {
+      "id": "https://openalex.org/W9100000002",
+      "doi": "https://doi.org/10.48550/arxiv.2108.00022",
+      "title": "Fixture citer without contexts",
+      "publication_year": 2021,
+      "publication_date": "2021-08-01",
+      "type": "preprint",
+      "authorships": [{"author": {"display_name": "Hal Nocontext"}}],
+      "primary_location": {"is_oa": true, "landing_page_url": "https://arxiv.org/abs/2108.00022", "pdf_url": null, "version": "submittedVersion", "source": {"display_name": "arXiv (Cornell University)", "type": "repository"}},
+      "locations": [],
+      "best_oa_location": null,
+      "is_retracted": false,
+      "cited_by_count": 1
+    },
+    {
+      "id": "https://openalex.org/W9100000003",
+      "doi": "https://doi.org/10.0000/fixture.citer.003",
+      "title": "Fixture citer with a future date",
+      "publication_year": 2031,
+      "publication_date": "2031-01-01",
+      "type": "article",
+      "authorships": [{"author": {"display_name": "Gil Future"}}],
+      "primary_location": {"is_oa": false, "landing_page_url": null, "pdf_url": null, "version": "publishedVersion", "source": {"display_name": "Fixture Venue", "type": "journal"}},
+      "locations": [],
+      "best_oa_location": null,
+      "is_retracted": false,
+      "cited_by_count": 0
+    }
+  ]
+}

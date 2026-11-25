@@ -17,6 +17,7 @@ from rapidfuzz import fuzz
 from adapters.scholarly import OALocation, ScholarlyPaper
 from adapters.scholarly.ids import (
     ARXIV_DOI_PREFIX,
+    arxiv_doi,
     author_key,
     extract_arxiv_id,
     normalize_doi,
@@ -53,8 +54,9 @@ class CanonicalPaper:
 
     @property
     def paper_id(self) -> str:
-        return make_paper_id(doi=self.doi, arxiv_id=self.arxiv_id, title=self.title,
-                             year=self.year)
+        """arXiv-only papers are keyed by their arXiv DOI whichever provider found them."""
+        doi = self.doi or (arxiv_doi(self.arxiv_id) if self.arxiv_id else None)
+        return make_paper_id(doi=doi, arxiv_id=self.arxiv_id, title=self.title, year=self.year)
 
     @property
     def provider_ids(self) -> dict[str, str]:

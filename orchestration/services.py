@@ -1,12 +1,15 @@
 """Builds real HTTP, scholarly and model clients from settings (no network until used)."""
 
+from pathlib import Path
+
 from adapters.embedder import SentenceTransformerEmbedder
 from adapters.http_client import CachedHttp
 from adapters.reranker import CrossEncoderReranker
 from adapters.scholarly.crossref import CrossrefClient
 from adapters.scholarly.openalex import OpenAlexClient
 from adapters.scholarly.semantic_scholar import SemanticScholarClient
-from core.config import Settings
+from core.config import PROVIDER_NAMES, Settings
+from core.llm import LLMCache, LLMClient, QuotaScheduler, UsageLog
 
 
 def make_http(settings: Settings, *, cache: bool = True) -> CachedHttp:
@@ -29,6 +32,20 @@ def make_scholarly_clients(settings: Settings, http: CachedHttp) -> tuple[
         CrossrefClient(http, base_url=settings.crossref_base_url,
                        contact_email=settings.crossref_contact_email),
     )
+
+
+def make_llm(settings: Settings, *, max_calls: int | None, command: str) -> LLMClient:
+    """The real client: every provider in .env, a disk cache, the quota state file and the
+    shared usage ledger. Providers without a key or model are skipped and recorded."""
+    return LLMClient([settings.provider_config(n) for n in PROVIDER_NAMES],
+                     cache=LLMCache(settings.cache_dir),
+                     scheduler=QuotaScheduler(state_path=settings.cache_dir / "llm" / "quota.json"),
+                     usage=UsageLog(ledger_path=usage_ledger(settings), command=command),
+                     timeout=settings.llm_timeout_seconds, max_calls=max_calls)
+
+
+def usage_ledger(settings: Settings) -> Path:
+    return settings.cache_dir / "llm" / "usage.jsonl"
 
 
 def make_embedder(settings: Settings) -> SentenceTransformerEmbedder:
