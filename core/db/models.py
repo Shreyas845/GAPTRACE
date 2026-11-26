@@ -193,6 +193,8 @@ class EvidenceRecordRow(ProvenanceMixin, Base):
     rationale: Mapped[str | None] = mapped_column(Text)
     extractor_version: Mapped[str] = mapped_column(String(32), nullable=False)
     confidence: Mapped[float] = mapped_column(Float, nullable=False)
+    # Internal, not in the contract (D-137): the quote matched only with case folded.
+    case_folded: Mapped[bool | None] = mapped_column(Boolean)
 
 
 class GapObjectRow(ProvenanceMixin, Base):

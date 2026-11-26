@@ -84,9 +84,11 @@ class FakeScholarlyApi:
         filters = dict(f.split(":", 1) for f in request.url.params.get("filter", "").split(",")
                        if ":" in f)
         if path == "/works" and "cites" in filters:
-            cited = filters["cites"]
-            works = list(self.citers_of.get(cited, self.openalex_citers
-                                            if cited == "W9000000001" else []))
+            works = []
+            for cited in filters["cites"].split("|"):
+                works += [w for w in self.citers_of.get(cited, self.openalex_citers
+                                                        if cited == "W9000000001" else [])
+                          if w not in works]
             works = self._window(works, filters)
             if request.url.params.get("sort") == "publication_date:asc":
                 works.sort(key=lambda w: w.get("publication_date") or "")

@@ -25,7 +25,7 @@ from contracts.enums import EvidenceType
 from contracts.enums import PaperRole as Role
 from contracts.ids import evidence_id, gap_id
 from engines.common import EngineContext
-from engines.e4_evidence.quotes import MATCHER_VERSION, locate_quote
+from engines.e4_evidence.quotes import MATCHER_VERSION, locate_quote_match
 
 ENGINE = "e5_verify"
 VERSION = "0.4.0"
@@ -106,6 +106,7 @@ def form_gaps(ctx: EngineContext, evidence: Sequence[EvidenceRecord],
 class QuoteGap:
     gap: GapObject
     evidence: EvidenceRecord | None
+    case_folded: bool = False
 
 
 def gap_from_quote(ctx: EngineContext, paper: PaperRecord, chunks: Sequence[Chunk],
@@ -114,10 +115,10 @@ def gap_from_quote(ctx: EngineContext, paper: PaperRecord, chunks: Sequence[Chun
     """A gap whose statement is `quote`, verified against the paper's canonical text."""
     for document_id in dict.fromkeys(c.document_id for c in chunks):
         canonical = text_of(document_id)
-        found = locate_quote(canonical, quote) if canonical else None
+        found = locate_quote_match(canonical, quote) if canonical else None
         if canonical is None or found is None:
             continue
-        start, end = found
+        start, end = found.start, found.end
         owner = next((c for c in chunks if c.document_id == document_id
                       and c.char_start <= start < c.char_end), None)
         if owner is None:
@@ -131,7 +132,8 @@ def gap_from_quote(ctx: EngineContext, paper: PaperRecord, chunks: Sequence[Chun
                               for c in chunks),
             rationale=None, extractor_version=QUOTE_EXTRACTOR, confidence=1.0,
             **ctx.prov(ENGINE, VERSION))
-        return QuoteGap(_gap(ctx, [record], record.quote, paper, t0), record)
+        return QuoteGap(_gap(ctx, [record], record.quote, paper, t0), record,
+                        found.case_folded)
     digest = hashlib.sha256(" ".join(quote.split()).encode("utf-8")).hexdigest()[:16]
     pseudo = f"quote:{paper.paper_id}:{digest}"
     return QuoteGap(_gap(ctx, [], quote, paper, t0, key_ids=[pseudo],

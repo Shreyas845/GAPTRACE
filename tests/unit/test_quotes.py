@@ -17,7 +17,7 @@ def test_whitespace_differences_are_tolerated_and_offsets_cover_the_original() -
 
 def test_any_other_difference_is_not_found() -> None:
     assert locate_quote(TEXT, "We leave passage compression to future work.") is None
-    assert locate_quote(TEXT, "we leave compression") is None  # case matters
+    # case is forgiven since D-137 (small caps), but flagged: see the case-folding tests
     assert locate_quote(TEXT, "   ") is None
 
 
@@ -55,7 +55,7 @@ def test_dash_variants_soft_hyphens_and_nfkc_symbols_are_normalised() -> None:
 def test_truncated_tails_paraphrases_and_case_still_fail() -> None:
     assert locate_quote(PDF, "LoRA can be combined with other efficient adaptation methods, "
                              "giving orthogonal gains.") is None
-    assert locate_quote(PDF, "lora can be combined with other efficient") is None
+    assert locate_quote(PDF, "lora may be combined with other efficient") is None
     assert locate_quote(PDF, "LoRA may be combined with other efficient adapta-tion methods") \
         is None
 
@@ -84,3 +84,34 @@ def test_a_real_compound_split_at_a_line_break_still_matches_with_its_hyphen() -
 
 def test_a_hyphen_inside_a_line_is_never_dropped() -> None:
     assert locate_quote("a self-attention layer", "a selfattention layer") is None
+
+
+# --- Approved amendments (D-137): symmetric line-break hyphens; case folding -------------
+
+from engines.e4_evidence.quotes import locate_quote_match  # noqa: E402
+
+
+def test_a_line_break_hyphen_in_the_quote_is_removable_too() -> None:
+    """D-126 approved symmetrically: a quote copied from a PDF may carry "con-" + newline."""
+    canonical = "use information in the middle of their input context (sec 2.3)."
+    found = locate_quote(canonical, "the middle of their input con-\ntext")
+    assert found is not None
+    assert canonical[found[0]:found[1]] == "the middle of their input context"
+
+
+def test_case_folding_matches_small_caps_and_flags_the_match() -> None:
+    canonical = "we did not establish\nthat QLORA can match full 16-bit finetuning performance."
+    match = locate_quote_match(canonical, "that QLoRA can match full 16-bit finetuning")
+    assert match is not None and match.case_folded
+    assert canonical[match.start:match.end] == "that QLORA can match full 16-bit finetuning"
+
+
+def test_an_exact_case_match_is_preferred_and_not_flagged() -> None:
+    canonical = "QLORA is small caps here. QLoRA is exact here."
+    match = locate_quote_match(canonical, "QLoRA is")
+    assert match is not None and not match.case_folded
+    assert match.start == canonical.index("QLoRA is")
+
+
+def test_case_folding_still_rejects_edited_words() -> None:
+    assert locate_quote_match("THAT QLORA CAN MATCH", "that qlora may match") is None

@@ -33,6 +33,7 @@ class DepthProfile(BaseModel):
     pool_size: int
     pool_citers_limit: int
     pool_search_limit: int
+    pool_citer_search_limit: int
 
 
 _EXTRA_CALL_PRIORITY = (
@@ -67,6 +68,7 @@ PROFILES: dict[str, DepthProfile] = {
         pool_size=30,
         pool_citers_limit=200,
         pool_search_limit=25,
+        pool_citer_search_limit=200,
     ),
     "full": DepthProfile(
         name="full",
@@ -92,5 +94,6 @@ PROFILES: dict[str, DepthProfile] = {
         pool_size=100,
         pool_citers_limit=1000,
         pool_search_limit=50,
+        pool_citer_search_limit=200,
     ),
 }

@@ -33,7 +33,7 @@ from core.llm import (
 )
 from engines.common import EngineContext
 from engines.e2_corpus.index import section_type
-from engines.e4_evidence.quotes import MATCHER_VERSION, locate_quote
+from engines.e4_evidence.quotes import MATCHER_VERSION, locate_quote_match
 
 ENGINE = "e4_evidence"
 VERSION = "0.3.0"
@@ -102,6 +102,7 @@ class E4Stats:
     stored: int = 0
     audited_ok: int = 0
     failure_reasons: list[str] = field(default_factory=list)
+    case_folded_ids: list[str] = field(default_factory=list)  # matched with case folded
 
     @property
     def verification_rate(self) -> float:
@@ -117,6 +118,7 @@ class E4Stats:
                      "dropped_unverified", "stored", "audited_ok"):
             setattr(self, name, getattr(self, name) + getattr(other, name))
         self.failure_reasons += other.failure_reasons
+        self.case_folded_ids += other.case_folded_ids
 
 
 def select_gap_chunks(chunks: Sequence[Chunk], max_chunks: int) -> list[Chunk]:
@@ -197,7 +199,7 @@ class _Verifier:
         if located is None:
             self.stats.dropped_unverified += 1
             return
-        text, start, end, owner = located
+        text, start, end, owner, case_folded = located
         self.stats.verified += 1
         stored = text[start:end]
         eid = evidence_id(owner.chunk_id, evidence_type.value, start, end, self.extractor)
@@ -211,23 +213,26 @@ class _Verifier:
             **self.ctx.prov(ENGINE, VERSION))
         self.stats.stored += 1
         self.stats.audited_ok += int(text[start:end] == stored)
+        if case_folded:
+            self.stats.case_folded_ids.append(eid)
 
-    def _locate(self, chunk: Chunk, quote: str) -> tuple[str, int, int, Chunk] | None:
+    def _locate(self, chunk: Chunk, quote: str) -> tuple[str, int, int, Chunk, bool] | None:
         canonical = self.text_of(chunk.document_id)
         if canonical is not None:
-            found = locate_quote(canonical, quote, hint=(chunk.char_start, chunk.char_end))
+            found = locate_quote_match(canonical, quote,
+                                       hint=(chunk.char_start, chunk.char_end))
             if found is None:
                 return None
-            start, end = found
             owner = next((c for c in self.chunks if c.document_id == chunk.document_id
-                          and c.char_start <= start < c.char_end), chunk)
-            return canonical, start, end, owner
-        local = locate_quote(chunk.text, quote)
+                          and c.char_start <= found.start < c.char_end), chunk)
+            return canonical, found.start, found.end, owner, found.case_folded
+        local = locate_quote_match(chunk.text, quote)
         if local is None:
             return None
         # Without stored canonical text, offsets are the chunk's offsets plus the local ones.
         text = " " * chunk.char_start + chunk.text
-        return text, chunk.char_start + local[0], chunk.char_start + local[1], chunk
+        return (text, chunk.char_start + local.start, chunk.char_start + local.end, chunk,
+                local.case_folded)
 
 
 def extract_gap_candidates(ctx: EngineContext, paper: PaperRecord, chunks: Sequence[Chunk],

@@ -213,3 +213,20 @@ def test_a_frozen_condition_cannot_be_edited_and_a_new_version_is_a_new_row(
     assert repository.insert(session, frozen) is True
     assert repository.insert(session, revised) is True
     assert count(session, models.ClosureConditionRow) == 2
+
+
+def test_row_extras_fill_non_contract_columns_per_row(session: Session) -> None:
+    """D-137: the case_folded flag lives beside the evidence row (the contract is frozen)."""
+    from contracts import EvidenceRecord
+    from tests.factories import make_evidence_record
+
+    plain = make_evidence_record()
+    folded = plain.model_copy(update={"evidence_id": "E-casefolded00001"})
+    flags = {folded.evidence_id: True}
+    repository.insert_many(session, [plain, folded], row_extras=lambda r: (
+        {"case_folded": flags.get(r.evidence_id, False)} if isinstance(r, EvidenceRecord)
+        else {}))
+    rows = dict(session.execute(select(models.EvidenceRecordRow.evidence_id,
+                                       models.EvidenceRecordRow.case_folded).where(
+        models.EvidenceRecordRow.run_id == RUN_ID)).all())
+    assert rows == {plain.evidence_id: False, folded.evidence_id: True}

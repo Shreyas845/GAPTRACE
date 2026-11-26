@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -36,7 +37,7 @@ from sqlalchemy.orm import Session
 from adapters.http_client import HttpError
 from adapters.reranker import Reranker
 from adapters.scholarly import ScholarlyPaper
-from adapters.scholarly.arxiv import keyword_query
+from adapters.scholarly.ids import normalize_title
 from contracts import Chunk, ClosureCondition, Document, GapObject, PaperRecord
 from contracts.ids import chunk_id, document_id
 from core.db import repository
@@ -64,7 +65,7 @@ from engines.e2_corpus.dates import RESOLVER_VERSION
 from engines.e2_corpus.dedup import CanonicalPaper, dedup
 from engines.e2_corpus.parse import PARSER_VERSION
 
-POOL_VERSION = "pool-1"
+POOL_VERSION = "pool-2"  # pool-1 + key-term queries, citer search, source records (D-138)
 ABSTRACT_PARSER = "abstract-only"
 ABSTRACT_PARSER_VERSION = "abstract-only-1"
 # Provider publication dates can be a venue date long after the arXiv version, so provider
@@ -98,77 +99,162 @@ def pool_id_for(gap_id: str, as_of: date, profile: str, condition_ids: Sequence[
     return "GP-" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
 
 
-def search_terms(condition_text: str) -> str:
-    """OpenAlex keyword search words for a condition (the arXiv query's words)."""
-    return " ".join(part.removeprefix("all:") for part in
-                    keyword_query(condition_text).split(" AND ") if part)
+_TERM = re.compile(r"[A-Za-z0-9][A-Za-z0-9\-]{1,}")
+_QUALIFIER = re.compile(r"\b(?:\d+(?:\.\d+)?[A-Za-z]*(?:-[a-z]+)?|[A-Z][A-Za-z0-9]*[A-Z0-9]"
+                        r"[A-Za-z0-9\-]*|[A-Z][a-z]+[A-Z][A-Za-z0-9]*)")
+# Words that say what kind of evidence a condition wants, not what it is about.
+GENERIC = frozenset("""
+a an the of to and or in on for with by from at as is are be its it this that their than then
+into using use used where when which while only also both each such without within between
+reports report reported shows show showing compares compare compared provides provide measures
+measure measured results result performance model models method methods baseline baselines
+standard original same study paper published later evaluate evaluated evaluation successful
+matches match matching level levels setting settings approach approaches significant
+""".split())
+MAX_TERMS_PER_QUERY = 3
+MAX_QUERIES_PER_CONDITION = 3
 
 
-def expected_calls(svc: BuildServices, n_conditions: int,
-                   has_openalex_id: bool) -> dict[str, int]:
+def key_terms(text: str) -> list[str]:
+    """A condition's specific terms: qualifiers (numbers with units, acronyms, CamelCase
+    names) in text order, then the other non-generic words, longest first."""
+    qualifiers = [q.lower() for q in _QUALIFIER.findall(text)]
+    words = [w.lower() for w in _TERM.findall(text)]
+    rest = sorted((w for w in dict.fromkeys(words) if w not in GENERIC and len(w) > 2
+                   and w not in qualifiers), key=lambda w: (-len(w), words.index(w)))
+    return [t for t in dict.fromkeys(qualifiers + rest) if t not in GENERIC]
+
+
+def condition_queries(text: str) -> list[list[str]]:
+    """At most 3 queries of 2-3 key terms each (D-138): the most specific terms together,
+    then the lead term with the next ones, then the second term with the rest. A condition
+    with one key term gives one one-term query."""
+    t = key_terms(text)
+    if len(t) <= 1:
+        return [t] if t else []
+    groups = [t[0:3], [t[0], *t[3:5]], [t[1], *t[5:7]]]
+    out: list[list[str]] = []
+    for g in groups:
+        if len(g) >= 2 and g not in out:
+            out.append(g[:MAX_TERMS_PER_QUERY])
+    return out[:MAX_QUERIES_PER_CONDITION]
+
+
+def arxiv_query(terms: Sequence[str]) -> str:
+    return " AND ".join(f"all:{t}" for t in terms)
+
+
+def expected_calls(svc: BuildServices, n_queries: int, n_source_records: int) -> dict[str, int]:
     """Upper bounds printed before a real pool build (Addendum 4 D7)."""
     prof = svc.profile
-    citer_pages = math.ceil(prof.pool_citers_limit / OPENALEX_PAGE) if has_openalex_id else 0
-    search_pages = n_conditions * math.ceil(prof.pool_search_limit / OPENALEX_PAGE)
-    s2 = n_conditions if bool(svc.s2.headers) else 0
-    candidates = prof.pool_citers_limit + n_conditions * 2 * prof.pool_search_limit
-    return {"openalex": citer_pages + search_pages,
-            "arxiv": n_conditions + math.ceil(candidates / 50),
-            "semantic_scholar": s2, "pdf_downloads_max": prof.pool_size, "llm": 0}
+    ascending = math.ceil(prof.pool_citers_limit / OPENALEX_PAGE) if n_source_records else 0
+    per_query = math.ceil(prof.pool_citer_search_limit / OPENALEX_PAGE) if n_source_records \
+        else 0
+    search_pages = n_queries * math.ceil(prof.pool_search_limit / OPENALEX_PAGE)
+    candidates = prof.pool_citers_limit + n_queries * (prof.pool_citer_search_limit
+                                                       + 2 * prof.pool_search_limit)
+    return {"openalex": 4 + ascending + n_queries * per_query + search_pages,
+            "arxiv": n_queries + math.ceil(candidates / 50),
+            "semantic_scholar": n_queries if bool(svc.s2.headers) else 0,
+            "pdf_downloads_max": prof.pool_size, "llm": 0}
+
+
+def source_work_ids(svc: BuildServices, source: PaperRecord, st: BuildState) -> list[str]:
+    """Every OpenAlex work record of the source paper (D-138): its own ID, the records of its
+    DOI and arXiv DOI, and records with the same normalised title within a year. OpenAlex
+    splits preprint and venue versions, and citers attach to either."""
+    ids = [source.openalex_id] if source.openalex_id else []
+    lookups = [d for d in (source.doi, f"10.48550/arxiv.{source.arxiv_id}"
+                           if source.arxiv_id else None) if d]
+    year = (source.first_version_date or source.published_date)
+    for doi in dict.fromkeys(lookups):
+        try:
+            work = svc.openalex.work_by_doi(doi)
+            st.ok("openalex")
+        except HttpError as exc:
+            st.failed("openalex", exc, stage="pool_source", doi=doi)
+            continue
+        if work is not None and work.openalex_id:
+            ids.append(work.openalex_id)
+    try:
+        same_title = svc.openalex.works_by_title(source.title, limit=10)
+        st.ok("openalex")
+    except HttpError as exc:
+        st.failed("openalex", exc, stage="pool_source", title=source.title)
+        same_title = []
+    key = normalize_title(source.title)
+    for work in same_title:
+        close_year = (year is None or work.year is None or abs(work.year - year.year) <= 1)
+        if work.openalex_id and normalize_title(work.title) == key and close_year:
+            ids.append(work.openalex_id)
+    return list(dict.fromkeys(ids))
 
 
 def _collect(svc: BuildServices, req: PoolRequest, st: BuildState, start: date,
              end: date) -> tuple[list[tuple[ScholarlyPaper, str]], list[dict[str, Any]],
-                                 list[str]]:
+                                 list[str], list[str]]:
     prof = svc.profile
     provider_end = min(end + DATE_SLACK, svc.today)
     found: list[tuple[ScholarlyPaper, str]] = []
     queries: list[dict[str, Any]] = []
     skips: list[str] = []
 
-    def run(label: str, provider: str, query: str, fetch: Any) -> None:
+    def run(label: str, provider: str, query: str, fetch: Any,
+            cap: int | None = None) -> int:
         if not st.allowed(provider):
             queries.append({"source": label, "query": query, "status": "skipped"})
-            return
+            return 0
         try:
             papers = fetch()
         except HttpError as exc:
             st.failed(provider, exc, stage="pool", query=query)
             queries.append({"source": label, "query": query, "status": f"error {exc.status}"})
-            return
+            return 0
         st.ok(provider)
+        papers = papers[:cap] if cap is not None else papers
         found.extend((p, label) for p in papers)
         queries.append({"source": label, "query": query, "status": "ok", "found": len(papers)})
+        return len(papers)
 
-    if req.source.openalex_id:
-        oid = req.source.openalex_id
-        run("openalex_citers", "openalex", f"cites:{oid} (ascending by date)",
-            lambda: svc.openalex.citing_in_window(oid, start=start, end=provider_end,
+    work_ids = source_work_ids(svc, req.source, st)
+    cites = "|".join(work_ids)
+    if work_ids:
+        run("openalex_citers", "openalex", f"cites:{cites} (ascending by date)",
+            lambda: svc.openalex.citing_in_window(cites, start=start, end=provider_end,
                                                   limit=prof.pool_citers_limit))
     else:
-        skips.append("openalex_citers: the source paper has no OpenAlex ID")
+        skips.append("openalex_citers: the source paper has no OpenAlex record")
     for cond in req.conditions:
-        terms = search_terms(cond.text)
-        run(f"openalex_search:{cond.condition_id}", "openalex", terms,
-            lambda t=terms: svc.openalex.search_in_window(
-                t, start=start, end=provider_end, limit=prof.pool_search_limit))
-        if svc.arxiv is None:
-            skips.append("arxiv_search: no arXiv client")
-        else:
-            arxiv = svc.arxiv
-            q = keyword_query(cond.text)
-            run(f"arxiv_search:{cond.condition_id}", "arxiv", q,
-                lambda q=q, a=arxiv: a.search(q, start=start, end=end,
-                                              limit=prof.pool_search_limit))
-    if bool(svc.s2.headers):
-        for cond in req.conditions:
-            terms = search_terms(cond.text)
-            run(f"semantic_scholar_search:{cond.condition_id}", "semantic_scholar", terms,
-                lambda t=terms: svc.s2.search(t, limit=prof.pool_search_limit))
-    else:
+        cond_queries = condition_queries(cond.text)
+        if not cond_queries:
+            skips.append(f"{cond.condition_id}: no key terms for a query")
+        citer_budget = prof.pool_citer_search_limit  # up to 200 relevance-ranked per condition
+        for terms in cond_queries:
+            text = " ".join(terms)
+            if work_ids and citer_budget > 0:
+                citer_budget -= run(
+                    f"openalex_citer_search:{cond.condition_id}", "openalex",
+                    f"cites:{cites} search={text!r}",
+                    lambda t=text, b=citer_budget: svc.openalex.citing_search_in_window(
+                        cites, t, start=start, end=provider_end, limit=b), cap=citer_budget)
+            run(f"openalex_search:{cond.condition_id}", "openalex", text,
+                lambda t=text: svc.openalex.search_in_window(
+                    t, start=start, end=provider_end, limit=prof.pool_search_limit))
+            if svc.arxiv is None:
+                skips.append("arxiv_search: no arXiv client")
+            else:
+                arxiv = svc.arxiv
+                q = arxiv_query(terms)
+                run(f"arxiv_search:{cond.condition_id}", "arxiv", q,
+                    lambda q=q, a=arxiv: a.search(q, start=start, end=end,
+                                                  limit=prof.pool_search_limit))
+            if bool(svc.s2.headers):
+                run(f"semantic_scholar_search:{cond.condition_id}", "semantic_scholar", text,
+                    lambda t=text: svc.s2.search(t, limit=prof.pool_search_limit))
+    if not bool(svc.s2.headers):
         skips.append("semantic_scholar: skipped (no API key; unauthenticated requests are "
                      "throttled with HTTP 429, so it does not work here)")
-    return found, queries, skips
+    return found, queries, skips, work_ids
 
 
 def _abstract_chunk(svc: BuildServices, paper: CanonicalPaper) -> str | None:
@@ -229,7 +315,7 @@ def build_gap_pool(svc: BuildServices, reranker: Reranker, req: PoolRequest) -> 
         raise ValueError(f"as_of {end} is not after the source available_date "
                          f"{req.source_available}")
     st = BuildState(echo=svc.echo, http=svc.http, hosts=provider_hosts(svc))
-    found, queries, skips = _collect(svc, req, st, start, end)
+    found, queries, skips, work_ids = _collect(svc, req, st, start, end)
     per_source = Counter(label.split(":")[0] for _, label in found)
     canon = [c for c in dedup([p for p, _ in found]) if c.paper_id != req.source.paper_id]
     label_of = {p.source_key: label for p, label in found}
@@ -290,6 +376,7 @@ def build_gap_pool(svc: BuildServices, reranker: Reranker, req: PoolRequest) -> 
         "window": {"start_exclusive": req.source_available.isoformat(),
                    "end_inclusive": end.isoformat()},
         "provider_date_filter_end": min(end + DATE_SLACK, svc.today).isoformat(),
+        "source_work_ids": work_ids,
         "candidates_per_source": dict(sorted(per_source.items())),
         "candidates_after_dedup": len(canon), "in_window": len(in_window),
         "skipped": dict(sorted(skipped.items())), "selected": len(selected),

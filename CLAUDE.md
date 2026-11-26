@@ -228,3 +228,9 @@ builds missing pools at closing date + 30 days):
 ```powershell
 uv run gaptrace eval-pool --build
 ```
+
+Score stored pools of an earlier pool version (row=pool ID), for example the `pool-1` pools:
+
+```powershell
+uv run gaptrace eval-pool --pool TH-G02=GP-92bbd5f61e3155e5 --pool TH-G06=GP-e367c2741dec6484
+```

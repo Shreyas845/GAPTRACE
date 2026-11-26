@@ -87,3 +87,12 @@ def test_a_quote_not_in_the_paper_forms_an_ineligible_gap_without_evidence() -> 
     assert missing.evidence is None and missing.gap.evidence_ids == []
     assert not missing.gap.eligible
     assert missing.gap.eligibility_reason == "source quote not found in canonical text"
+
+
+def test_a_small_caps_quote_is_located_case_folded_and_flagged() -> None:
+    found = gap_from_quote(CTX, PAPER, chunks(), text_of,
+                           "OUR READER PROCESSES EVERY PASSAGE AT FULL LENGTH.",
+                           t0=date(2023, 10, 12), origin="row TG3")
+    assert found.evidence is not None and found.case_folded
+    assert found.evidence.quote == "Our reader processes every passage at full length."
+    assert found.gap.eligible

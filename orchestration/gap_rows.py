@@ -20,7 +20,7 @@ from sqlalchemy import Engine, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
-from contracts import ClosureCondition, GapObject, PaperRecord
+from contracts import ClosureCondition, EvidenceRecord, GapObject, PaperRecord
 from core.db import repository
 from core.db.models import (
     ConditionSetRow,
@@ -130,7 +130,9 @@ def freeze_conditions(ctx: EngineContext, engine: Engine, prepared: PreparedGap,
     ids = [c.condition_id for c in cs.frozen]
     set_key = json.dumps([gap.gap_id, ids, cs.outcome, RULE_VERSION, ctx.run_id])
     with Session(engine) as session, session.begin():
-        repository.insert_many(session, records)
+        folded = prepared.quote_gap.case_folded
+        repository.insert_many(session, records, row_extras=lambda r: (
+            {"case_folded": folded} if isinstance(r, EvidenceRecord) else {}))
         session.execute(pg_insert(ConditionSetRow).values(
             set_id="CS-" + hashlib.sha256(set_key.encode("utf-8")).hexdigest()[:16],
             gap_id=gap.gap_id, condition_ids=ids, content_hash=cs.content_hash,

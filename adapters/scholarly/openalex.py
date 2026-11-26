@@ -148,6 +148,20 @@ class OpenAlexClient:
         return self._pages({"filter": f"cites:{openalex_id},{_window(start, end)}",
                             "sort": "publication_date:asc", "select": SELECT}, limit)
 
+    def citing_search_in_window(self, cites: str, query: str, *, start: date, end: date,
+                                limit: int) -> list[ScholarlyPaper]:
+        """Citers of `cites` (one ID or several joined by "|") in [start, end] that match
+        `query`, most relevant first (D-138)."""
+        return self._pages({"filter": f"cites:{cites},{_window(start, end)}",
+                            "search": query, "select": SELECT}, limit)
+
+    def works_by_title(self, title: str, *, limit: int = 10) -> list[ScholarlyPaper]:
+        """Works whose title matches `title` (OpenAlex splits preprint and venue records)."""
+        clean = " ".join("".join(c if c.isalnum() else " " for c in title).split())
+        if not clean:
+            return []
+        return self._pages({"filter": f"title.search:{clean}", "select": SELECT}, limit)
+
     def search_in_window(self, query: str, *, start: date, end: date,
                          limit: int) -> list[ScholarlyPaper]:
         """Keyword search restricted to publication dates in [start, end] (D6b)."""

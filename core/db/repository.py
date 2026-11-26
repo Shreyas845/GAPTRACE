@@ -4,7 +4,7 @@ Inserts use `ON CONFLICT DO NOTHING` on the deterministic IDs (or the record has
 append-only tables), so re-inserting a record is idempotent.
 """
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import date, datetime
 from typing import Any
 
@@ -63,9 +63,11 @@ def insert(session: Session, record: BaseContract) -> bool:
 
 
 def insert_many(session: Session, records: Iterable[BaseContract], batch_size: int = 500,
-                extra_values: dict[str, Any] | None = None) -> int:
+                extra_values: dict[str, Any] | None = None,
+                row_extras: Callable[[BaseContract], dict[str, Any]] | None = None) -> int:
     """Insert records in batches per contract type; returns how many rows were new.
-    `extra_values` fills non-contract columns (e.g. chunks.parser_version) on every row."""
+    `extra_values` fills non-contract columns (e.g. chunks.parser_version) on every row;
+    `row_extras` fills them per record (e.g. evidence_records.case_folded)."""
     by_type: dict[type[BaseContract], list[BaseContract]] = {}
     for record in records:
         check_provenance(record)
@@ -75,7 +77,8 @@ def insert_many(session: Session, records: Iterable[BaseContract], batch_size: i
         model = model_for(contract_type)
         primary_key = list(inspect(model).primary_key)
         for start in range(0, len(group), batch_size):
-            rows = [{**_row_values(r), **(extra_values or {})}
+            rows = [{**_row_values(r), **(extra_values or {}),
+                     **(row_extras(r) if row_extras else {})}
                     for r in group[start:start + batch_size]]
             stmt = (pg_insert(model).values(rows).on_conflict_do_nothing()
                     .returning(*primary_key))

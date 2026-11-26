@@ -99,7 +99,8 @@ def run_e4(context: EngineContext, deps: EngineDeps, idea: IdeaProfile,
                                                   "proposed", "verified",
                                                   "dropped_unverified", "stored")},
                "verification_rate": stats.verification_rate, "drop_rate": stats.drop_rate,
-               "budget_stop": budget_stop, "failure_reasons": stats.failure_reasons[:5]}
+               "budget_stop": budget_stop, "failure_reasons": stats.failure_reasons[:5],
+               "case_folded_ids": stats.case_folded_ids}
     new_chunks = {k: v for k, v in loaded.items() if k not in chunks}
     return E4Run(records, new_chunks, summary)
 

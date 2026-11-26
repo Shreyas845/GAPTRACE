@@ -149,12 +149,20 @@ def test_gap_row_to_frozen_conditions_to_pool_without_reading_gold(
         prepared.gap, frozen, found[1], prepared.t0, POOL_AS_OF))
     cov = result.coverage
     assert cov["window"] == {"start_exclusive": "2020-05-04", "end_inclusive": "2024-12-31"}
-    assert set(cov["candidates_per_source"]) >= {"openalex_citers", "openalex_search",
-                                                 "arxiv_search"}
+    assert set(cov["candidates_per_source"]) >= {"openalex_citers", "openalex_citer_search",
+                                                 "openalex_search", "arxiv_search"}
+    assert "W9000000001" in cov["source_work_ids"]  # every OpenAlex record of the source
+    arxiv_queries = [q["query"] for q in cov["queries"] if q["source"].startswith("arxiv")]
+    assert arxiv_queries and all(q.count(" AND ") <= 2 for q in arxiv_queries)
+    searched_citers = [r for r in world.api.requests
+                       if "cites:" in r.url.params.get("filter", "")
+                       and r.url.params.get("search")]
+    assert searched_citers  # relevance-ranked citers, in addition to date-ascending ones
     assert any("semantic_scholar" in s for s in cov["source_skips"])  # no key: skipped
     citer_calls = [r for r in world.api.requests if "cites:" in r.url.params.get("filter", "")]
-    assert citer_calls and all(r.url.params["sort"] == "publication_date:asc"
-                               for r in citer_calls)
+    ascending = [r for r in citer_calls if not r.url.params.get("search")]
+    assert ascending and all(r.url.params["sort"] == "publication_date:asc"
+                             for r in ascending)
     ids = {p["paper_id"] for p in result.papers}
     assert W1 not in ids  # the source paper is never its own closure candidate
     by_id = {p["paper_id"]: p for p in result.papers}

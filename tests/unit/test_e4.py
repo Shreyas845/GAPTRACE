@@ -170,3 +170,16 @@ def test_private_competitor_prompts_are_split_into_batches_with_unique_passage_i
     assert stats.llm_calls == len(seen) == 4
     assert all(f'"id": "p{i + 1}"' in seen[i] for i in range(4))
     assert batch_chunks(chunks(), 10_000) == [chunks()]
+
+
+def test_case_folded_quotes_are_stored_as_the_canonical_slice_and_listed() -> None:
+    def respond(messages: Sequence[dict[str, str]]) -> dict[str, Any]:
+        return {"items": [{"passage_id": "p1", "quote": "WE LEAVE PASSAGE COMPRESSION TO "
+                           "FUTURE WORK.", "gap_type": "EXPLICIT", "restatement": "x",
+                           "confidence": 0.9}]}
+
+    records, stats = extract_gap_candidates(CTX, PAPER, chunks(), text_of,
+                                            mock_client({GapItems: respond}), max_items=8)
+    (record,) = records
+    assert record.quote == "We leave passage compression to future work."
+    assert stats.case_folded_ids == [record.evidence_id]

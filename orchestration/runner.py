@@ -54,10 +54,13 @@ def write_run_folder(run_dir: Path, records: list[BaseContract], summary: dict[s
 
 
 def store_run(database_url: str, records: list[BaseContract], summary: dict[str, Any]) -> int:
+    folded = set((summary.get("e4") or {}).get("case_folded_ids") or [])
     engine = make_engine(database_url)
     try:
         with Session(engine) as session, session.begin():
-            inserted = repository.insert_many(session, records)
+            inserted = repository.insert_many(session, records, row_extras=lambda r: (
+                {"case_folded": r.evidence_id in folded}  # type: ignore[attr-defined]
+                if type(r).__name__ == "EvidenceRecord" else {}))
             repository.save_run_summary(
                 session, run_id=summary["run_id"],
                 started_at=datetime.fromisoformat(summary["started_at"]),

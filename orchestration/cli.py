@@ -925,7 +925,12 @@ def conditions_command(
 def _pool_for_row(row_id: str, as_of: date, snapshot: str | None, profile: Profile,
                   llm: LLMMode, max_calls: int | None, run_id: str) -> tuple[Any, Any]:
     """Conditions frozen and stored first (D4), then the pool (D6)."""
-    from engines.e2_corpus.pool import PoolRequest, build_gap_pool, expected_calls
+    from engines.e2_corpus.pool import (
+        PoolRequest,
+        build_gap_pool,
+        condition_queries,
+        expected_calls,
+    )
     from orchestration.gap_rows import freeze_conditions, stored_frozen_conditions
 
     settings = get_settings()
@@ -951,7 +956,8 @@ def _pool_for_row(row_id: str, as_of: date, snapshot: str | None, profile: Profi
         return prepared, None
     svc = _build_services(profile, "build-gap-pool")
     svc.run_id = run_id
-    estimate = expected_calls(svc, len(frozen), bool(prepared.source.openalex_id))
+    n_queries = sum(len(condition_queries(c.text)) for c in frozen)
+    estimate = expected_calls(svc, n_queries, int(bool(prepared.source.openalex_id)))
     typer.echo(f"{row_id}: gap {prepared.gap.gap_id}; {len(frozen)} frozen condition(s); "
                f"window ({prepared.t0}, {as_of}]; expected calls (upper bounds): {estimate}")
     result = build_gap_pool(svc, make_reranker(settings), PoolRequest(
@@ -1010,6 +1016,9 @@ def eval_pool(
     profile: Annotated[Profile, typer.Option()] = Profile.fast,
     llm: Annotated[LLMMode, typer.Option()] = LLMMode.real,
     max_calls: Annotated[int | None, typer.Option(help="LLM call budget.")] = None,
+    pool: Annotated[list[str] | None, typer.Option(
+        help="Score these stored pools instead (ROW=POOL_ID, repeatable), e.g. an earlier "
+             "pool version.")] = None,
 ) -> None:
     """Part C2: for each dev row, is the gold closing paper in the candidates, in the window,
     in the selected set, and at what rank? Pools use as_of = closing date + 30 days. Gold is
@@ -1022,8 +1031,8 @@ def eval_pool(
     configure_logging(console=False, secrets=settings.all_secrets())
     targets = pool_targets(settings.gold_dev_dir)
     run_id = new_run_id()
-    pools: dict[str, str] = {}
-    for target in targets.targets:
+    pools: dict[str, str] = dict(p.split("=", 1) for p in (pool or []))
+    for target in ([] if pool else targets.targets):
         if build:
             _, result = _pool_for_row(target.row_id, target.as_of, snapshot, profile, llm,
                                       max_calls, run_id)
@@ -1041,13 +1050,16 @@ def eval_pool(
                                                profile.value, [c.condition_id for c in frozen])
     rows = score_pools(_engine(), settings.gold_dev_dir, pools)
     typer.echo("")
-    typer.echo(f"{'row':8} {'closing paper':22} {'as of':10} {'cand':>4} {'window':>6} "
-               f"{'sel':>4} {'rank':>5} {'in window':>9}  status")
+    typer.echo(f"{'row':8} {'pool':19} {'closing paper':22} {'as of':10} {'cand':>4} "
+               f"{'window':>6} {'sel':>4} {'rank/cap':>8} {'in window':>9}  status")
     for r in rows:
-        typer.echo(f"{r['row_id']:8} {r['closing'][:22]:22} {str(r.get('as_of') or '-'):10} "
+        cap = PROFILES[profile.value].pool_size
+        rank = f"{r['rank']}/{cap}" if r.get("rank") else f"-/{cap}"
+        typer.echo(f"{r['row_id']:8} {r.get('pool_id') or '-':19} {r['closing'][:22]:22} "
+                   f"{str(r.get('as_of') or '-'):10} "
                    f"{'yes' if r.get('in_candidates') else 'no':>4} "
                    f"{'yes' if r.get('in_window') else 'no':>6} "
-                   f"{'yes' if r.get('selected') else 'no':>4} {r.get('rank') or '-':>5} "
+                   f"{'yes' if r.get('selected') else 'no':>4} {rank:>8} "
                    f"{r.get('candidates_in_window') or '-':>9}  {r['status']}")
     typer.echo(f"HTTP calls per host: {http_totals()}")
     typer.echo(f"Rows with no closing paper: {len(targets.no_closing_paper)} "
