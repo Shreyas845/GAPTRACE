@@ -33,7 +33,7 @@ from engines import (
     e7_feasibility,
     e8_report,
 )
-from engines.common import EngineContext
+from engines.common import EngineContext, assert_frozen_for_retrieval
 from engines.e2_corpus.index import section_type
 from engines.e2_corpus.retrieval import SnapshotRetriever
 from engines.e3_landscape.snapshot import snapshot_landscape
@@ -169,16 +169,37 @@ def build_graph(deps: EngineDeps) -> Any:
                 "extracted": done, "records": new}
 
     def form_node(state: RunState) -> dict[str, Any]:
+        """E5 Part A and B: gaps from verified GAP_SOURCE evidence, then conditions drafted,
+        reviewed and frozen per eligible gap (at most `e5_max_gaps`). Only gaps with frozen
+        conditions go on to closure retrieval; no status is assigned here."""
         context = ctx(state)
-        gaps = e5_formation.form_gaps(context, list(state["evidence"].values()),
-                                      state["papers"], state["roles"])
-        conditions = e5_conditions.draft_and_freeze(context, gaps)
-        return {"gaps": gaps, "conditions": conditions, "records": [*gaps, *conditions]}
+        evidence = state["evidence"]
+        papers = state["papers"]
+        retriever_papers = getattr(deps.retriever, "papers", {})
+        dates = {pid: getattr(retriever_papers.get(pid), "available", None) for pid in papers}
+        all_gaps = e5_formation.form_gaps(context, list(evidence.values()), papers,
+                                          state["roles"], available_dates=dates)
+        eligible = sorted((g for g in all_gaps if g.eligible),
+                          key=lambda g: (-g.corroboration_count, g.gap_id))
+        sets = []
+        for gap in eligible[:deps.profile.e5_max_gaps]:
+            quote = evidence[gap.evidence_ids[0]].quote if gap.evidence_ids else gap.statement
+            title = papers[gap.source_paper_ids[0]].title if gap.source_paper_ids else ""
+            sets.append(e5_conditions.form_conditions(context, gap, quote, title, deps.llm,
+                                                      now=context.clock()))
+        frozen_ids = {s.gap_id for s in sets if s.outcome == "frozen"}
+        conditions = [c for s in sets for c in s.frozen]
+        return {"gaps": [g for g in all_gaps if g.gap_id in frozen_ids],
+                "conditions": conditions, "condition_sets": sets,
+                "records": [*all_gaps, *[c for s in sets for c in s.records]]}
 
     def closure_node(state: RunState) -> dict[str, Any]:
         round_ = state.get("closure_round", -1) + 1
         gaps = pending_gaps(state, round_)
         gap_ids = {g.gap_id for g in gaps}
+        for gap in gaps:  # D4: never retrieve closure candidates for an unfrozen gap
+            assert_frozen_for_retrieval(
+                gap.gap_id, [c for c in state["conditions"] if c.gap_id == gap.gap_id])
         idea = state["idea"]
         found = e2_corpus.retrieve_closure_candidates(
             ctx(state), round_, gaps, [c for c in state["conditions"] if c.gap_id in gap_ids],

@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -31,6 +32,14 @@ class HttpError(RuntimeError):
         super().__init__(f"{message} ({status}) for {url}")
         self.url = url
         self.status = status
+
+
+@dataclass(frozen=True)
+class TextResult:
+    text: str
+    status: int
+    from_cache: bool
+    fetched_at: str
 
 
 @dataclass(frozen=True)
@@ -91,6 +100,8 @@ class CachedHttp:
         self._last_request: dict[str, float] = {}
         # Hosts answered from the disk cache only: a miss raises without a request (D-114).
         self.offline_hosts: set[str] = set()
+        self.request_counts: Counter[str] = Counter()  # network requests (retries included)
+        self.cache_hits: Counter[str] = Counter()
 
     # -- public API -----------------------------------------------------------------------
 
@@ -103,6 +114,24 @@ class CachedHttp:
                   headers: Mapping[str, str] | None = None, secret_params: Sequence[str] = (),
                   use_cache: bool = True) -> JsonResult:
         return self._json("POST", url, params, body, headers, secret_params, use_cache)
+
+    def get_text(self, url: str, *, params: Mapping[str, Any] | None = None,
+                 headers: Mapping[str, str] | None = None,
+                 use_cache: bool = True) -> TextResult:
+        """A text body (for example arXiv's Atom XML), cached like JSON responses."""
+        key = self._key("GET-TEXT", url, dict(params or {}), None)
+        if use_cache and (hit := self._cache_get(key)) is not None:
+            self.cache_hits[urlsplit(url).hostname or ""] += 1
+            return TextResult(hit["body"], hit["status"], True, hit["fetched_at"])
+        if (urlsplit(url).hostname or "") in self.offline_hosts:
+            raise HttpError(url, None, "offline: provider disabled and no cached response")
+        response = self._send("GET", url, params, None, headers)
+        fetched_at = datetime.now(UTC).isoformat()
+        if use_cache:
+            self._cache_put(key, {"method": "GET", "url": url, "params": dict(params or {}),
+                                  "status": response.status_code, "fetched_at": fetched_at,
+                                  "body": response.text})
+        return TextResult(response.text, response.status_code, False, fetched_at)
 
     def get_bytes(self, url: str, *, headers: Mapping[str, str] | None = None) -> BytesResult:
         response = self._send("GET", url, None, None, headers)
@@ -117,6 +146,7 @@ class CachedHttp:
         public_params = {k: v for k, v in (params or {}).items() if k not in secret_params}
         key = self._key(method, url, public_params, body)
         if use_cache and (hit := self._cache_get(key)) is not None:
+            self.cache_hits[urlsplit(url).hostname or ""] += 1
             return JsonResult(hit["body"], hit["status"], True, hit["fetched_at"])
         if (urlsplit(url).hostname or "") in self.offline_hosts:
             raise HttpError(url, None, "offline: provider disabled and no cached response")
@@ -138,6 +168,7 @@ class CachedHttp:
         last_status: int | None = None
         for attempt in range(self.max_retries + 1):
             self._respect_interval(host)
+            self.request_counts[host] += 1
             try:
                 response = self.client.request(method, url, params=params, json=body,
                                                headers=dict(headers or {}))

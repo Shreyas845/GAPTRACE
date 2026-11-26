@@ -92,3 +92,21 @@ def test_semantic_scholar_is_preferred_when_it_answers(pg_url: str, tmp_path: Pa
         rows = session.scalars(select(CitationEdgeRow).where(
             CitationEdgeRow.cited_paper_id == "P-FALLBACK-S2")).all()
     assert all(r.provider == "semantic_scholar" and r.contexts_available for r in rows)
+
+
+def test_a_citer_without_doi_arxiv_or_title_and_year_is_skipped_and_counted(
+        pg_url: str, tmp_path: Path) -> None:
+    """OpenAlex can list a citer with no DOI, no arXiv ID and no title or year; it cannot get
+    a paper ID, so it is skipped and counted instead of stopping the build."""
+    nameless: dict[str, object] = {
+                "id": "https://openalex.org/W9199999999", "doi": None, "title": None,
+                "publication_year": None, "publication_date": None, "authorships": [],
+                "locations": [], "primary_location": {}, "best_oa_location": None,
+                "cited_by_count": 0, "is_retracted": False, "type": "article"}
+    api = FakeScholarlyApi(s2_rate_limited=True)
+    api.openalex_citers = [*api.openalex_citers, nameless]
+    svc = services(pg_url, tmp_path, api)
+    state = BuildState(echo=lambda line: None)
+    source, stored = fetch_citations_for(svc, CITED, state)
+    assert source == "openalex" and stored == 3
+    assert state.counts["citers_unidentifiable"] == 1

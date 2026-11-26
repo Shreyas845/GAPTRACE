@@ -1,4 +1,4 @@
-﻿"""E4 role-conditioned extraction (Addendum 3 Part D) on synthetic chunks with a mock LLM."""
+"""E4 role-conditioned extraction (Addendum 3 Part D) on synthetic chunks with a mock LLM."""
 
 from collections.abc import Sequence
 from datetime import UTC, date, datetime

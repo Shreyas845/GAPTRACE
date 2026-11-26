@@ -80,6 +80,10 @@ def parse_work(work: dict[str, Any]) -> ScholarlyPaper:
         work_type=work.get("type"), raw=work)
 
 
+def _window(start: date, end: date) -> str:
+    return f"from_publication_date:{start.isoformat()},to_publication_date:{end.isoformat()}"
+
+
 class OpenAlexClient:
     name = "openalex"
 
@@ -136,6 +140,19 @@ class OpenAlexClient:
         citation contexts."""
         return self._pages({"filter": f"cites:{openalex_id}", "sort": "cited_by_count:desc",
                             "select": SELECT}, limit)
+
+    def citing_in_window(self, openalex_id: str, *, start: date, end: date,
+                         limit: int) -> list[ScholarlyPaper]:
+        """Citers published in [start, end], oldest first (Addendum 4 D6a: never newest-first,
+        so the earliest closing candidates are not cut off by the limit)."""
+        return self._pages({"filter": f"cites:{openalex_id},{_window(start, end)}",
+                            "sort": "publication_date:asc", "select": SELECT}, limit)
+
+    def search_in_window(self, query: str, *, start: date, end: date,
+                         limit: int) -> list[ScholarlyPaper]:
+        """Keyword search restricted to publication dates in [start, end] (D6b)."""
+        return self._pages({"search": query, "filter": _window(start, end), "select": SELECT},
+                           limit)
 
     def work_by_doi(self, doi: str) -> ScholarlyPaper | None:
         normalized = normalize_doi(doi)

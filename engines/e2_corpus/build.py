@@ -29,6 +29,7 @@ from sqlalchemy.orm import Session
 from adapters.embedder import Embedder
 from adapters.http_client import CachedHttp, HttpError
 from adapters.scholarly import CitationRecord, ScholarlyPaper
+from adapters.scholarly.arxiv import ArxivClient
 from adapters.scholarly.crossref import CrossrefClient
 from adapters.scholarly.ids import ARXIV_DOI_PREFIX, arxiv_doi
 from adapters.scholarly.openalex import OpenAlexClient
@@ -50,6 +51,8 @@ from core.db.models import (
 )
 from core.provenance import producer_name, stamp, utc_now
 from engines.e2_corpus.chunking import CHUNKER_VERSION, chunk_document
+from engines.e2_corpus.date_store import resolve_dates
+from engines.e2_corpus.dates import RESOLVER_VERSION
 from engines.e2_corpus.dedup import CanonicalPaper, dedup
 from engines.e2_corpus.index import CITATION_CONTEXT, bm25_tokens, save_bm25
 from engines.e2_corpus.parse import PARSER_VERSION, parse_pdf
@@ -94,6 +97,7 @@ class BuildServices:
     today: date
     run_id: str
     is_mock: bool = False
+    arxiv: ArxivClient | None = None
 
 
 @dataclass
@@ -212,8 +216,10 @@ def gold_papers(svc: BuildServices, spec: DomainSpec, gold_dir: Path | None,
         return []
     rows = [r for r in load_gap_rows(gold_dir).valid if r.domain == spec.name]
     ideas = [i for i in load_ideas(gold_dir).valid if i.domain == spec.name]
+    # Gap-row source papers and the ideas' anticipating papers only. Closing papers are gold
+    # answers and never shape discovery (Addendum 4 D1, D-125).
     refs: list[PaperRef] = list(dict.fromkeys(
-        [ref for r in rows for ref in (r.source_paper, r.closing_paper) if ref is not None]
+        [r.source_paper for r in rows]
         + [i.anticipating_paper for i in ideas if i.anticipating_paper is not None]))
     out = []
     for ref in refs:
@@ -512,6 +518,12 @@ def _openalex_records(svc: BuildServices, cited: CitedPaper,
     return records
 
 
+def _identifiable(c: ScholarlyPaper) -> bool:
+    """A paper ID needs a DOI, an arXiv ID, or a title with a year (contracts.ids)."""
+    year = c.published_date.year if c.published_date else c.year
+    return bool(c.doi or c.arxiv_id or (c.title and year is not None))
+
+
 def _citation_rows(svc: BuildServices, cited: CitedPaper, records: Sequence[CitationRecord],
                    provider: str) -> tuple[list[Any], list[dict[str, Any]], list[Document],
                                            list[dict[str, Any]], list[Chunk],
@@ -593,7 +605,9 @@ def fetch_citations_for(svc: BuildServices, cited: CitedPaper, st: BuildState,
             st.failed("openalex", exc, stage="citations", paper_id=cited.paper_id)
     if records is None or used is None:
         return None, 0
-    rows = _citation_rows(svc, cited, records, used)
+    usable = [r for r in records if _identifiable(r.citing)]
+    st.counts["citers_unidentifiable"] += len(records) - len(usable)
+    rows = _citation_rows(svc, cited, usable, used)
     _store_citation_rows(svc, *rows)
     edges = rows[5]
     st.counts[f"citation_edges_{used}"] += len(edges)
@@ -639,7 +653,9 @@ def backfill_citations(svc: BuildServices, papers: Sequence[CitedPaper],
             st.failed("semantic_scholar", exc, stage="backfill", paper_id=cited.paper_id)
             counts["papers_failed"] += 1
             continue
-        papers_, metas, docs, texts, chunks, edges = _citation_rows(svc, cited, records,
+        usable = [r for r in records if _identifiable(r.citing)]
+        counts["citers_unidentifiable"] += len(records) - len(usable)
+        papers_, metas, docs, texts, chunks, edges = _citation_rows(svc, cited, usable,
                                                                     "semantic_scholar")
         new_edges = [e for e in edges if e["citing_paper_id"] not in existing]
         enrich = [e for e in edges if existing.get(e["citing_paper_id"]) is False]
@@ -681,6 +697,13 @@ def build_corpus(svc: BuildServices, req: BuildRequest) -> dict[str, Any]:
     started = utc_now()
     spec = load_domains(svc.settings.domains_file)[req.domain]
     st = BuildState(echo=svc.echo, http=svc.http, hosts=provider_hosts(svc))
+    if (not svc.s2.headers and svc.settings.s2_cache_only_without_key
+            and isinstance(svc.http, CachedHttp)):
+        # Without a key Semantic Scholar answers mostly HTTP 429 and each call burns minutes
+        # of backoff, so it is used from the disk cache only (D-132).
+        st.disabled.add("semantic_scholar")
+        svc.http.offline_hosts.add(st.hosts["semantic_scholar"])
+        svc.echo("      Semantic Scholar: no API key, so cached responses only")
     cfg_hash = config_hash(svc.settings.model_copy(update={"profile": svc.profile.name}))
 
     svc.echo(f"[1/9] Discovery: {len(spec.queries)} queries x "
@@ -714,6 +737,10 @@ def build_corpus(svc: BuildServices, req: BuildRequest) -> dict[str, Any]:
 
     svc.echo("[4/9] Storing paper records and provider metadata")
     store_papers(svc, selected)
+    dates = resolve_dates(svc.engine, [s.paper.paper_id for s in selected], svc.arxiv,
+                          today=svc.today, run_id=svc.run_id)
+    st.counts.update({f"dates_{k}": v for k, v in dates["counts"].items()})
+    svc.echo(f"      available dates ({RESOLVER_VERSION}): {dates['counts']}")
     svc.echo("[5/9] Fetching open-access PDFs, parsing and chunking")
     fetch_and_parse(svc, selected, st)
     with Session(svc.engine) as session:
@@ -757,7 +784,8 @@ def build_corpus(svc: BuildServices, req: BuildRequest) -> dict[str, Any]:
         "seed_queries": spec.queries,
         "years": [svc.settings.discovery_start_year, req.snapshot_as_of.year],
         "embedder": svc.embedder.model_id, "chunker_version": CHUNKER_VERSION,
-        "parser_version": PARSER_VERSION,
+        "parser_version": PARSER_VERSION, "date_resolver_version": RESOLVER_VERSION,
+        "dates_moved_earlier": dates["moved_earlier"],
         "counts": dict(sorted(st.counts.items())),
         "open_access_full_text_share": round(oa_share, 4),
         "parsed_full_text_share": round(parsed_ok / len(selected), 4) if selected else 0.0,
@@ -765,6 +793,8 @@ def build_corpus(svc: BuildServices, req: BuildRequest) -> dict[str, Any]:
         "parse_failures": st.parse_failures, "pdf_failures": st.pdf_failures,
         "provider_failures": st.provider_failures,
         "providers_disabled_after_429": sorted(st.disabled), "bm25_path": str(bm25_path),
+        "semantic_scholar_cache_only": (not svc.s2.headers
+                                        and svc.settings.s2_cache_only_without_key),
         "is_mock": svc.is_mock,
     }
     manifest_path = svc.settings.snapshots_dir / sid / "manifest.json"

@@ -1,5 +1,6 @@
 """Builds real HTTP, scholarly and model clients from settings (no network until used)."""
 
+from collections import Counter
 from pathlib import Path
 
 from adapters.embedder import SentenceTransformerEmbedder
@@ -11,8 +12,27 @@ from adapters.scholarly.semantic_scholar import SemanticScholarClient
 from core.config import PROVIDER_NAMES, Settings
 from core.llm import LLMCache, LLMClient, QuotaScheduler, UsageLog
 
+_HTTP_CLIENTS: list[CachedHttp] = []
+
+
+def http_totals() -> dict[str, dict[str, int]]:
+    """Network requests and cache hits per host, over every client this process made."""
+    requests: Counter[str] = Counter()
+    hits: Counter[str] = Counter()
+    for client in _HTTP_CLIENTS:
+        requests.update(client.request_counts)
+        hits.update(client.cache_hits)
+    return {host: {"requests": requests[host], "cache_hits": hits[host]}
+            for host in sorted(set(requests) | set(hits))}
+
 
 def make_http(settings: Settings, *, cache: bool = True) -> CachedHttp:
+    client = _new_http(settings, cache)
+    _HTTP_CLIENTS.append(client)
+    return client
+
+
+def _new_http(settings: Settings, cache: bool) -> CachedHttp:
     return CachedHttp(settings.cache_dir / "http" if cache else None,
                       timeout=settings.http_timeout_seconds, max_retries=settings.http_max_retries,
                       backoff_seconds=settings.http_backoff_seconds,

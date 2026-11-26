@@ -96,7 +96,8 @@ def built(pg_url: str, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Bui
     settings = Settings(_env_file=None, discovery_start_year=2020, relevance_min_score=-1.0,
                         snapshots_dir=root / "snapshots", pdfs_dir=root / "pdfs",
                         cache_dir=root / "cache", domains_file=root / "domains.yaml",
-                        gold_dev_dir=gold)
+                        gold_dev_dir=gold,
+                        s2_cache_only_without_key=False)  # the fake S2 does not throttle
     api = FakeScholarlyApi(pdfs=pdfs())
     http = CachedHttp(root / "cache" / "http", client=api.client(), sleep=lambda s: None)
     engine = create_engine(pg_url)
@@ -124,7 +125,7 @@ def test_manifest_counts_and_shares(built: Built) -> None:
     m = built.manifest
     counts = m["counts"]
     assert m["snapshot_id"].startswith("S-") and len(m["snapshot_id"]) == 18
-    assert counts["forced_gold"] == 3 and m["gold_missing"] == []
+    assert counts["forced_gold"] == 2 and m["gold_missing"] == []  # no closing paper (D1)
     assert counts["discovered_openalex"] == 4 and counts["discovered_semantic_scholar"] == 3
     assert counts["selected"] == counts["after_dedup"] == 6
     assert counts["pdf_fetched"] == 4 and counts["no_oa_location"] == 2
@@ -275,7 +276,9 @@ def test_snapshot_membership_and_gold_force_inclusion(built: Built) -> None:
             SnapshotPaperRow.forced.is_(True))))
         w2_links = session.scalar(select(PaperRecordRow.version_links).where(
             PaperRecordRow.paper_id == W2))
-    assert forced == {W1, W4, W2_PREPRINT}  # gap-row papers and the idea's anticipating paper
+    # The gap row's source paper and the idea's anticipating paper; never the gold closing
+    # paper W4 (Addendum 4 D1): it is in the snapshot only if discovery finds it.
+    assert forced == {W1, W2_PREPRINT} and W4 not in forced
     assert w2_links == ["https://arxiv.org/abs/2103.00002"]
 
 
@@ -289,3 +292,42 @@ def test_eval_retrieval_ranks_the_closing_paper(built: Built) -> None:
     assert result.as_of == date(2021, 9, 20)
     n, recall = recall_summary(results)
     assert n == 1 and recall in {0.0, 1.0}
+
+
+def test_the_build_resolves_available_dates_and_records_the_resolver(built: Built) -> None:
+    """D2: a new snapshot records its date resolver and every member has a resolved date."""
+    from engines.e2_corpus.date_store import load_available_dates
+    from engines.e2_corpus.dates import RESOLVER_VERSION
+
+    m = built.manifest
+    assert m["date_resolver_version"] == RESOLVER_VERSION
+    with Session(built.engine) as session:
+        members = list(session.scalars(select(SnapshotPaperRow.paper_id).where(
+            SnapshotPaperRow.snapshot_id == m["snapshot_id"])))
+    dates = load_available_dates(built.engine, members)
+    assert set(dates) == set(members)
+    assert retriever(built).date_resolver_version == RESOLVER_VERSION
+
+
+def test_without_a_key_semantic_scholar_is_used_from_the_cache_only(
+        pg_url: str, tmp_path: Path) -> None:
+    """D-132: a keyless build sends no Semantic Scholar request and says so in the manifest."""
+    (tmp_path / "domains.yaml").write_text(
+        "domains:\n  nlp:\n    label: test\n    queries:\n      - retrieval readers\n",
+        encoding="utf-8")
+    settings = Settings(_env_file=None, discovery_start_year=2020, relevance_min_score=-1.0,
+                        snapshots_dir=tmp_path / "snapshots", pdfs_dir=tmp_path / "pdfs",
+                        cache_dir=tmp_path / "cache", domains_file=tmp_path / "domains.yaml")
+    api = FakeScholarlyApi(pdfs=pdfs())
+    http = CachedHttp(tmp_path / "cache" / "http", client=api.client(), sleep=lambda s: None)
+    engine = create_engine(pg_url)
+    svc = BuildServices(settings=settings, profile=PROFILES["fast"], engine=engine,
+                        openalex=OpenAlexClient(http), s2=SemanticScholarClient(http),
+                        crossref=CrossrefClient(http), http=http,
+                        embedder=MockEmbedder(dim=768), echo=lambda line: None, today=TODAY,
+                        run_id="R-01TESTS2CACHEONLY000000000", is_mock=True)
+    manifest = build_corpus(svc, BuildRequest("nlp", AS_OF, limit=3, with_citations=True))
+    engine.dispose()
+    assert api.hits("api.semanticscholar.org") == 0
+    assert manifest["semantic_scholar_cache_only"] is True
+    assert manifest["counts"]["discovered_openalex"] > 0

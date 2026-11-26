@@ -40,6 +40,7 @@ class RunState(TypedDict, total=False):
     extracted: set[tuple[str, str]]
     gaps: list[GapObject]
     conditions: list[ClosureCondition]
+    condition_sets: list[Any]
     query_conditions: dict[str, str]
     closure_round: int
     assessments: list[ConditionAssessment]

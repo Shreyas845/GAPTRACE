@@ -25,3 +25,62 @@ def test_hint_prefers_the_occurrence_inside_the_window() -> None:
     text = "future work. Then later: future work."
     start, _ = locate_quote(text, "future work.", hint=(13, len(text))) or (0, 0)
     assert start == text.rindex("future work.")
+
+
+# --- D3 (Addendum 4): typography-tolerant matching, exact canonical slice stored ---------
+
+PDF = ("LoRA can be combined with other eﬃcient adapta‑tion methods, potentially "
+       "providing orthogonal improvement. The rank‐deﬁciency of ∆W is "
+       "a source of inspira­tion – for future work.")
+
+
+def test_ligatures_and_non_breaking_hyphens_match_and_the_canonical_slice_is_returned() -> None:
+    quote = "LoRA can be combined with other efficient adapta-tion methods"
+    found = locate_quote(PDF, quote)
+    assert found is not None
+    start, end = found
+    assert PDF[start:end] == "LoRA can be combined with other eﬃcient adapta‑tion methods"
+    assert PDF[start:end] != quote  # the stored text is the canonical slice, not the LLM's
+
+
+def test_dash_variants_soft_hyphens_and_nfkc_symbols_are_normalised() -> None:
+    found = locate_quote(PDF, "The rank-deficiency of ∆W is a source of inspiration - "
+                              "for future work.")
+    assert found is not None
+    start, end = found
+    assert PDF[start:end].startswith("The rank‐deﬁciency")
+    assert PDF[start:end].endswith("for future work.")
+
+
+def test_truncated_tails_paraphrases_and_case_still_fail() -> None:
+    assert locate_quote(PDF, "LoRA can be combined with other efficient adaptation methods, "
+                             "giving orthogonal gains.") is None
+    assert locate_quote(PDF, "lora can be combined with other efficient") is None
+    assert locate_quote(PDF, "LoRA may be combined with other efficient adapta-tion methods") \
+        is None
+
+
+def test_a_quote_ending_inside_a_ligature_covers_the_whole_ligature() -> None:
+    start, end = locate_quote(PDF, "other ef") or (0, 0)
+    assert PDF[start:end] == "other eﬃ"
+
+
+# Line-break hyphenation is a soft hyphen made visible (D3 interpretation, D-126).
+TWO_COLUMN = ("degrades when models must access and\nuse information in the middle of their "
+              "input con-\ntext (sec 2.3). We apply self-\nattention to every in-\nput.")
+
+
+def test_a_line_break_hyphen_can_be_dropped_and_the_canonical_slice_is_kept() -> None:
+    found = locate_quote(TWO_COLUMN, "use information in the middle of their input context")
+    assert found is not None
+    start, end = found
+    assert TWO_COLUMN[start:end] == "use information in the middle of their input con-\ntext"
+
+
+def test_a_real_compound_split_at_a_line_break_still_matches_with_its_hyphen() -> None:
+    start, end = locate_quote(TWO_COLUMN, "We apply self-attention to every input.") or (0, 0)
+    assert TWO_COLUMN[start:end] == "We apply self-\nattention to every in-\nput."
+
+
+def test_a_hyphen_inside_a_line_is_never_dropped() -> None:
+    assert locate_quote("a self-attention layer", "a selfattention layer") is None

@@ -1,4 +1,4 @@
-﻿"""Adapters and clients handed to the engines."""
+"""Adapters and clients handed to the engines."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -20,10 +20,14 @@ from engines.e2_corpus.mock_retriever import MockRetriever
 from engines.e2_corpus.retrieval import Retriever, SnapshotRetriever
 from engines.e4_evidence.mock import mock_closure_items, mock_competitor_items, mock_gap_items
 from engines.e4_evidence.roles import ClosureItems, CompetitorItems, GapItems
+from engines.e5_verify.conditions import ConditionDrafts, CriticNotes
+from engines.e5_verify.conditions.mock import mock_condition_drafts, mock_critic_notes
 
 MOCK_RESPONDERS: dict[Any, Any] = {E1Output: mock_e1_output, GapItems: mock_gap_items,
                                    CompetitorItems: mock_competitor_items,
-                                   ClosureItems: mock_closure_items}
+                                   ClosureItems: mock_closure_items,
+                                   ConditionDrafts: mock_condition_drafts,
+                                   CriticNotes: mock_critic_notes}
 
 
 @dataclass

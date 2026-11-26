@@ -1,4 +1,4 @@
-﻿"""The LangGraph workflow on mocks, without the database."""
+"""The LangGraph workflow on mocks, without the database."""
 
 from datetime import date
 from pathlib import Path

@@ -102,6 +102,8 @@ class Settings(BaseSettings):
     http_max_retries: int = 5
     http_backoff_seconds: float = 2.0
     arxiv_min_interval_seconds: float = 3.0
+    # Without a key Semantic Scholar mostly answers HTTP 429; use its cached responses only.
+    s2_cache_only_without_key: bool = True
     semantic_scholar_min_interval_seconds: float = 1.1
 
     # Corpus build (Addendum 2 B1-B5)

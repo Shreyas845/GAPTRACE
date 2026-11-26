@@ -25,6 +25,7 @@ from core.db.models import (
     ChunkRow,
     CitationEdgeRow,
     DocumentTextRow,
+    PaperAvailableDateRow,
     PaperMetadataRow,
     PaperRecordRow,
     PaperRoleRow,
@@ -156,13 +157,28 @@ class SnapshotRetriever:
                 select(PaperMetadataRow.paper_id, PaperMetadataRow.date_suspect,
                        PaperMetadataRow.publication_status)
                 .where(PaperMetadataRow.paper_id.in_(members)))}
+            # Snapshots built with a date resolver filter by its available_date (D2); older
+            # snapshots keep the dates they were built with.
+            self.date_resolver_version: str | None = (snapshot.manifest or {}).get(
+                "date_resolver_version")
+            resolved: dict[str, tuple[date | None, bool]] = {}
+            if self.date_resolver_version:
+                resolved = {pid: (value, suspect) for pid, value, suspect in session.execute(
+                    select(PaperAvailableDateRow.paper_id,
+                           PaperAvailableDateRow.available_date,
+                           PaperAvailableDateRow.date_suspect).where(
+                        PaperAvailableDateRow.paper_id.in_(members),
+                        PaperAvailableDateRow.resolver_version == self.date_resolver_version))}
             self.papers: dict[str, _PaperMeta] = {}
             for pid, first, published in session.execute(
                     select(PaperRecordRow.paper_id, PaperRecordRow.first_version_date,
                            PaperRecordRow.published_date)
                     .where(PaperRecordRow.paper_id.in_(members))):
                 suspect, status = meta.get(pid, (False, None))
-                self.papers[pid] = _PaperMeta(first or published, suspect, status)
+                available = first or published
+                if pid in resolved:
+                    available, suspect = resolved[pid]
+                self.papers[pid] = _PaperMeta(available, suspect, status)
             path = bm25_path or (Path(snapshot.bm25_path) if snapshot.bm25_path else None)
         if path is None or not path.exists():
             raise FileNotFoundError(f"BM25 index for {snapshot_id} is missing; rebuild it "

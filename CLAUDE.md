@@ -200,3 +200,31 @@ uv run gaptrace run --idea-file tests/fixtures/idea_rag.txt --as-of 2026-12-01 -
 ```powershell
 uv run gaptrace run --idea-id TH-I01 --as-of 2026-12-01 --snapshot S-cf65e55767dd7a97 --llm real
 ```
+
+### Dates, conditions and closure pools (Phase 4A)
+
+Resolve available dates (arXiv v1 vs provider dates) for a snapshot's papers:
+
+```powershell
+uv run gaptrace resolve-dates --domain nlp
+```
+
+Form each dev row's gap from its quote and freeze its closure conditions (writes
+`runs/<run_id>/conditions_review.md`; no gap status is assigned):
+
+```powershell
+uv run gaptrace conditions --all-rows --llm real
+```
+
+Build one gap's closure pool (conditions are frozen first if needed):
+
+```powershell
+uv run gaptrace build-gap-pool --gap-row TH-G02 --as-of 2023-06-22
+```
+
+Check whether each dev row's closing paper is in its pool (gold is read only here; `--build`
+builds missing pools at closing date + 30 days):
+
+```powershell
+uv run gaptrace eval-pool --build
+```

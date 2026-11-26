@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SYNTHETIC fixture in the shape of the arXiv export API Atom feed; not real data. -->
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
+  <title>arXiv Query (synthetic)</title>
+  <entry>
+    <id>http://arxiv.org/abs/2310.00001v3</id>
+    <updated>2024-05-31T10:00:00Z</updated>
+    <published>2023-10-12T17:59:58Z</published>
+    <title>A Synthetic Quantization-Aware
+      Low-Rank Initialisation</title>
+    <summary>We study a synthetic initialisation for quantized adapters.</summary>
+    <author><name>Ada Example</name></author>
+    <author><name>Bo Sample</name></author>
+    <arxiv:doi>10.9999/synthetic.2024.1</arxiv:doi>
+    <link href="http://arxiv.org/abs/2310.00001v3" rel="alternate" type="text/html"/>
+    <link title="pdf" href="http://arxiv.org/pdf/2310.00001v3" rel="related" type="application/pdf"/>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2402.00002v1</id>
+    <updated>2024-02-01T00:00:00Z</updated>
+    <published>2024-02-01T00:00:00Z</published>
+    <title>Synthetic Batched Adapter Serving</title>
+    <summary>We serve many synthetic adapters in one batch.</summary>
+    <author><name>Cy Fixture</name></author>
+    <link title="pdf" href="http://arxiv.org/pdf/2402.00002v1" rel="related" type="application/pdf"/>
+  </entry>
+</feed>

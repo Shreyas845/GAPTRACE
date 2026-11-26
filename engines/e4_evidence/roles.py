@@ -33,7 +33,7 @@ from core.llm import (
 )
 from engines.common import EngineContext
 from engines.e2_corpus.index import section_type
-from engines.e4_evidence.quotes import locate_quote
+from engines.e4_evidence.quotes import MATCHER_VERSION, locate_quote
 
 ENGINE = "e4_evidence"
 VERSION = "0.3.0"
@@ -176,7 +176,8 @@ def _call[T: BaseModel](llm: LLMClient, prompt: Prompt, values: dict[str, str],
 
 
 def _extractor(prompt: Prompt, kind: str) -> str:
-    return f"e4-{kind}/{prompt.version}+{prompt.sha256[:8]}"
+    """Prompt identity plus the quote matcher version (D3 changes what verifies)."""
+    return f"e4-{kind}/{prompt.version}+{prompt.sha256[:8]}+{MATCHER_VERSION}"
 
 
 class _Verifier:

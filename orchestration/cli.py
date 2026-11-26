@@ -8,7 +8,7 @@ from collections.abc import Callable
 from datetime import date, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import httpx
 import typer
@@ -18,6 +18,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from adapters.http_client import HttpError
+from adapters.scholarly.arxiv import ArxivClient
 from contracts import PaperRecord
 from contracts.ids import run_id as new_run_id
 from core.config import PROFILES, PROVIDER_NAMES, get_settings
@@ -59,6 +60,7 @@ from eval.retrieval_eval import (
 )
 from orchestration.runner import run_pipeline
 from orchestration.services import (
+    http_totals,
     make_embedder,
     make_http,
     make_llm,
@@ -330,7 +332,7 @@ def build_corpus_command(
     svc = BuildServices(settings=settings, profile=PROFILES[profile.value], engine=_engine(),
                         openalex=openalex, s2=s2, crossref=crossref, http=http,
                         embedder=embedder, echo=typer.echo, today=date.today(),
-                        run_id=new_run_id())
+                        run_id=new_run_id(), arxiv=ArxivClient(http))
     manifest = build_corpus(svc, BuildRequest(domain, snapshot_as_of.date(), limit, citations,
                                               settings.gold_dev_dir))
     typer.echo(f"Snapshot {manifest['snapshot_id']} ({domain}, as of "
@@ -454,7 +456,7 @@ def _build_services(profile: Profile, command: str) -> BuildServices:
     return BuildServices(settings=settings, profile=PROFILES[profile.value], engine=_engine(),
                          openalex=openalex, s2=s2, crossref=crossref, http=http,
                          embedder=make_embedder(settings), echo=typer.echo, today=date.today(),
-                         run_id=new_run_id())
+                         run_id=new_run_id(), arxiv=ArxivClient(http))
 
 
 @app.command()
@@ -507,6 +509,41 @@ def citing(
     for e in trusted[:sample]:
         typer.echo(f"  {e.citing_date}  [{e.provider}, {e.date_source}]  "
                    f"{(titles.get(e.citing_paper_id) or '')[:90]}")
+
+
+@app.command("resolve-dates")
+def resolve_dates_command(
+    snapshot: Annotated[str | None, typer.Option(help="Snapshot whose papers to resolve.")]
+        = None,
+    domain: Annotated[str | None, typer.Option(help="Latest snapshot of this domain.")] = None,
+    max_calls: Annotated[int | None, typer.Option(
+        help="LLM call budget (C6). This command makes no LLM calls.")] = None,
+) -> None:
+    """D2: resolve available_date (arXiv v1 vs provider dates) for a snapshot's papers and
+    append the rows; stored paper records are not changed. Prints papers whose date moved
+    earlier. Older snapshots keep filtering with the dates they were built with."""
+    from engines.e2_corpus.date_store import resolve_dates
+    from engines.e2_corpus.dates import RESOLVER_VERSION
+
+    settings = get_settings()
+    configure_logging(console=False, secrets=settings.all_secrets())
+    engine = _engine()
+    sid = _snapshot(engine, snapshot, domain)
+    with Session(engine) as session:
+        members = list(session.scalars(select(SnapshotPaperRow.paper_id).where(
+            SnapshotPaperRow.snapshot_id == sid)))
+    http = make_http(settings)
+    typer.echo(f"Expected HTTP calls: at most {-(-len(members) // 50)} arXiv requests "
+               f"(50 IDs each, 3 s apart); LLM calls: 0")
+    report = resolve_dates(engine, members, ArxivClient(http), today=date.today(),
+                           run_id=new_run_id())
+    typer.echo(f"Snapshot {sid}: {len(members)} papers; resolver {RESOLVER_VERSION}; "
+               f"{report['counts']}")
+    for moved in report["moved_earlier"]:
+        typer.echo(f"  {moved['before']} -> {moved['after']} ({moved['source']}): "
+                   f"{moved['title'][:80]}")
+    for error in report["errors"]:
+        typer.echo(f"  error: {error}")
 
 
 @app.command("backfill-citations")
@@ -769,6 +806,253 @@ def eval_e1(
                                              if q is not None}}
                                          for r in results]}, indent=2), encoding="utf-8")
     typer.echo(f"Wrote {out}")
+
+
+# --- Phase 4A: gap rows, frozen conditions, closure pools ------------------------------------
+
+
+def _phase4_llm(settings: Any, llm: LLMMode, max_calls: int | None, profile: Profile,
+                command: str) -> Any:
+    from core.llm import LLMCache, LLMClient, MockLLM, QuotaScheduler
+    from orchestration.deps import MOCK_RESPONDERS
+
+    if llm is LLMMode.mock:
+        return LLMClient([], cache=LLMCache(settings.cache_dir), scheduler=QuotaScheduler(),
+                         mock=MockLLM(MOCK_RESPONDERS))
+    return make_llm(settings, max_calls=max_calls or PROFILES[profile.value].max_llm_calls,
+                    command=command)
+
+
+def _prepare_rows(row_ids: list[str], snapshot: str | None, profile: Profile, run_id: str,
+                  is_mock: bool) -> tuple[list[Any], dict[str, str]]:
+    """Gaps for dev rows from their quote (source paper, quote and year only: D1)."""
+    from adapters.mocks import MockEmbedder, MockReranker
+    from eval.gold_loaders import gap_row_input
+    from orchestration.gap_rows import find_source, prepare_gap
+
+    settings = get_settings()
+    engine = _engine()
+    http = make_http(settings)
+    prepared, errors = [], {}
+    retrievers: dict[str, SnapshotRetriever] = {}
+    for row_id in row_ids:
+        row = gap_row_input(settings.gold_dev_dir, row_id)
+        if row is None:
+            errors[row_id] = "no such dev row"
+            continue
+        found = find_source(engine, row.source_paper, snapshot)
+        if found is None:
+            errors[row_id] = f"source paper {row.source_paper} is in no snapshot"
+            continue
+        sid, source = found
+        if sid not in retrievers:
+            retrievers[sid] = SnapshotRetriever(engine, sid, MockEmbedder(
+                dim=settings.embedding_dim), MockReranker())
+        ctx = EngineContext(run_id=run_id, as_of=date.today(), is_mock=is_mock,
+                            profile=PROFILES[profile.value], corpus_snapshot_id=sid)
+        prepared.append(prepare_gap(ctx, engine, retrievers[sid], row, source,
+                                    arxiv=ArxivClient(http), today=date.today()))
+    return prepared, errors
+
+
+@app.command("conditions")
+def conditions_command(
+    gap_row: Annotated[list[str] | None, typer.Option(
+        help="Dev gap row ID (repeatable).")] = None,
+    all_rows: Annotated[bool, typer.Option("--all-rows", help="Every dev gap row.")] = False,
+    snapshot: Annotated[str | None, typer.Option(
+        help="Snapshot holding the source paper (default: newest that has it).")] = None,
+    llm: Annotated[LLMMode, typer.Option(help="real or mock LLM.")] = LLMMode.real,
+    max_calls: Annotated[int | None, typer.Option(help="LLM call budget.")] = None,
+    profile: Annotated[Profile, typer.Option()] = Profile.fast,
+    runs_dir: Annotated[Path | None, typer.Option()] = None,
+) -> None:
+    """Parts A2 and B: form each dev row's gap from its quote, draft, review and freeze its
+    closure conditions, store them, and write runs/<run_id>/conditions_review.md. No gap
+    status is assigned."""
+    from eval.gold_loaders import gap_row_ids
+    from orchestration.gap_rows import freeze_conditions, write_review
+    from orchestration.runner import llm_call_counts, llm_model_ids, prompt_versions
+
+    settings = get_settings()
+    configure_logging(console=False, secrets=settings.all_secrets())
+    row_ids = gap_row_ids(settings.gold_dev_dir) if all_rows else list(gap_row or [])
+    if not row_ids:
+        raise typer.BadParameter("give --gap-row or --all-rows")
+    typer.echo(f"Expected calls: LLM 2 per row (generator + critic), at most 4 with one "
+               f"regeneration: <= {4 * len(row_ids)} for {len(row_ids)} rows; HTTP: at most "
+               f"{len(row_ids)} arXiv date lookups")
+    run_id = new_run_id()
+    client = _phase4_llm(settings, llm, max_calls, profile, "conditions")
+    prepared, errors = _prepare_rows(row_ids, snapshot, profile, run_id,
+                                     is_mock=llm is LLMMode.mock)
+    engine = _engine()
+    for p in prepared:
+        ctx = EngineContext(run_id=run_id, as_of=date.today(), is_mock=llm is LLMMode.mock,
+                            profile=PROFILES[profile.value], corpus_snapshot_id=p.snapshot_id)
+        freeze_conditions(ctx, engine, p, client)
+    for p in prepared:
+        cs = p.conditions
+        typer.echo("")
+        typer.echo(f"{p.row_id}: gap {p.gap.gap_id} (source {p.source.title[:60]}; t0 {p.t0} "
+                   f"from {p.t0_source}; quote located: "
+                   f"{'yes' if p.quote_gap.evidence else 'no'}; eligible {p.gap.eligible})")
+        typer.echo(f"  outcome {cs.outcome if cs else '-'}; attempts {cs.attempts if cs else 0};"
+                   f" generator {cs.generator if cs else '-'}; critic {cs.critic if cs else '-'}")
+        for c in p.stored_frozen:
+            typer.echo(f"  FROZEN {c.condition_id} v{c.version} at {c.frozen_at}:")
+            typer.echo(f"    {c.text}")
+        for r in (cs.reviews if cs else []):
+            if r.state == "REJECTED":
+                typer.echo(f"  REJECTED (attempt {r.attempt}): {r.draft.text[:120]} "
+                           f"[{'; '.join(r.reasons)}]")
+        if cs and cs.failures:
+            typer.echo(f"  LLM failures: {cs.failures}")
+    for row_id, error in errors.items():
+        typer.echo(f"{row_id}: {error}")
+    usage = client.usage.records
+    run_dir = (runs_dir or settings.runs_dir) / run_id
+    write_review(run_dir, prepared, {
+        "run_id": run_id, "kind": "conditions", "rows": row_ids, "errors": errors,
+        "snapshots": sorted({p.snapshot_id for p in prepared}),
+        "model_ids": {"llm": llm_model_ids(usage)}, "prompt_versions": prompt_versions(usage),
+        "llm_calls": llm_call_counts(usage), "is_mock": llm is LLMMode.mock})
+    typer.echo(f"\nLLM calls: {llm_call_counts(usage)}")
+    typer.echo(f"HTTP calls per host: {http_totals()}")
+    typer.echo(f"Review file: {run_dir / 'conditions_review.md'}")
+
+
+def _pool_for_row(row_id: str, as_of: date, snapshot: str | None, profile: Profile,
+                  llm: LLMMode, max_calls: int | None, run_id: str) -> tuple[Any, Any]:
+    """Conditions frozen and stored first (D4), then the pool (D6)."""
+    from engines.e2_corpus.pool import PoolRequest, build_gap_pool, expected_calls
+    from orchestration.gap_rows import freeze_conditions, stored_frozen_conditions
+
+    settings = get_settings()
+    items, errors = _prepare_rows([row_id], snapshot, profile, run_id,
+                                  is_mock=llm is LLMMode.mock)
+    if not items:
+        typer.echo(f"{row_id}: {errors.get(row_id, 'not prepared')}")
+        return None, None
+    prepared = items[0]
+    engine = _engine()
+    frozen = stored_frozen_conditions(engine, prepared.gap.gap_id)
+    if not frozen:
+        ctx = EngineContext(run_id=run_id, as_of=date.today(), is_mock=llm is LLMMode.mock,
+                            profile=PROFILES[profile.value],
+                            corpus_snapshot_id=prepared.snapshot_id)
+        typer.echo(f"{row_id}: no stored frozen conditions; forming them first "
+                   "(LLM: 2-4 calls)")
+        freeze_conditions(ctx, engine, prepared,
+                          _phase4_llm(settings, llm, max_calls, profile, "build-gap-pool"))
+        frozen = prepared.stored_frozen
+    if not frozen:
+        typer.echo(f"{row_id}: conditions_not_formed; no pool is built")
+        return prepared, None
+    svc = _build_services(profile, "build-gap-pool")
+    svc.run_id = run_id
+    estimate = expected_calls(svc, len(frozen), bool(prepared.source.openalex_id))
+    typer.echo(f"{row_id}: gap {prepared.gap.gap_id}; {len(frozen)} frozen condition(s); "
+               f"window ({prepared.t0}, {as_of}]; expected calls (upper bounds): {estimate}")
+    result = build_gap_pool(svc, make_reranker(settings), PoolRequest(
+        prepared.gap, frozen, prepared.source, prepared.t0, as_of))
+    return prepared, result
+
+
+def _print_coverage(row_id: str, result: Any) -> None:
+    cov = result.coverage
+    typer.echo(f"{row_id}: pool {result.pool_id} ({'reused' if result.reused else 'built'}) "
+               f"window {cov['window']['start_exclusive']} < d <= "
+               f"{cov['window']['end_inclusive']}")
+    typer.echo(f"  candidates per source {cov['candidates_per_source']}; after dedup "
+               f"{cov['candidates_after_dedup']}; in window {cov['in_window']}; skipped "
+               f"{cov['skipped']}; selected {cov['selected']}/{cov['cap']}")
+    typer.echo(f"  OA share (selected) {cov['oa_share_selected']}; parsed full text "
+               f"{cov['parsed_full_text']}; abstract-only {cov['abstract_only']}; no text "
+               f"{cov['no_text']}; PDF failures {cov['pdf_failures']}; quarantined "
+               f"{cov['quarantined']}")
+    for q in cov["queries"]:
+        typer.echo(f"  query [{q['source'].split(':')[0]}] {q['query'][:90]!r}: {q['status']}"
+                   + (f", {q['found']} found" if "found" in q else ""))
+    for skip in cov["source_skips"]:
+        typer.echo(f"  skip: {skip}")
+    if cov["errors"]:
+        typer.echo(f"  errors: {cov['errors'][:5]}")
+
+
+@app.command("build-gap-pool")
+def build_gap_pool_command(
+    gap_row: Annotated[str, typer.Option(help="Dev gap row ID.")],
+    as_of: Annotated[datetime, typer.Option(formats=["%Y-%m-%d"],
+                                            help="Latest as-of date the pool must serve.")],
+    snapshot: Annotated[str | None, typer.Option()] = None,
+    profile: Annotated[Profile, typer.Option()] = Profile.fast,
+    llm: Annotated[LLMMode, typer.Option(help="For conditions if none are frozen yet.")]
+        = LLMMode.real,
+    max_calls: Annotated[int | None, typer.Option(help="LLM call budget.")] = None,
+) -> None:
+    """Part C1 (Addendum 4 D6): the closure-candidate pool of one gap, after its conditions
+    are frozen. Gold closing papers are never used."""
+    settings = get_settings()
+    configure_logging(console=False, secrets=settings.all_secrets())
+    _, result = _pool_for_row(gap_row, as_of.date(), snapshot, profile, llm, max_calls,
+                              new_run_id())
+    if result is not None:
+        _print_coverage(gap_row, result)
+    typer.echo(f"HTTP calls per host: {http_totals()}")
+
+
+@app.command("eval-pool")
+def eval_pool(
+    build: Annotated[bool, typer.Option("--build/--no-build",
+                                        help="Build missing pools first.")] = False,
+    snapshot: Annotated[str | None, typer.Option()] = None,
+    profile: Annotated[Profile, typer.Option()] = Profile.fast,
+    llm: Annotated[LLMMode, typer.Option()] = LLMMode.real,
+    max_calls: Annotated[int | None, typer.Option(help="LLM call budget.")] = None,
+) -> None:
+    """Part C2: for each dev row, is the gold closing paper in the candidates, in the window,
+    in the selected set, and at what rank? Pools use as_of = closing date + 30 days. Gold is
+    read only by eval code."""
+    from engines.e2_corpus.pool import pool_id_for
+    from eval.pool_eval import pool_targets, score_pools
+    from orchestration.gap_rows import stored_frozen_conditions
+
+    settings = get_settings()
+    configure_logging(console=False, secrets=settings.all_secrets())
+    targets = pool_targets(settings.gold_dev_dir)
+    run_id = new_run_id()
+    pools: dict[str, str] = {}
+    for target in targets.targets:
+        if build:
+            _, result = _pool_for_row(target.row_id, target.as_of, snapshot, profile, llm,
+                                      max_calls, run_id)
+            if result is not None:
+                pools[target.row_id] = result.pool_id
+                _print_coverage(target.row_id, result)
+            continue
+        items, _ = _prepare_rows([target.row_id], snapshot, profile, run_id, False)
+        if not items:
+            continue
+        frozen = stored_frozen_conditions(_engine(), items[0].gap.gap_id)
+        prepared = items[0]
+        if frozen:
+            pools[target.row_id] = pool_id_for(prepared.gap.gap_id, target.as_of,
+                                               profile.value, [c.condition_id for c in frozen])
+    rows = score_pools(_engine(), settings.gold_dev_dir, pools)
+    typer.echo("")
+    typer.echo(f"{'row':8} {'closing paper':22} {'as of':10} {'cand':>4} {'window':>6} "
+               f"{'sel':>4} {'rank':>5} {'in window':>9}  status")
+    for r in rows:
+        typer.echo(f"{r['row_id']:8} {r['closing'][:22]:22} {str(r.get('as_of') or '-'):10} "
+                   f"{'yes' if r.get('in_candidates') else 'no':>4} "
+                   f"{'yes' if r.get('in_window') else 'no':>6} "
+                   f"{'yes' if r.get('selected') else 'no':>4} {r.get('rank') or '-':>5} "
+                   f"{r.get('candidates_in_window') or '-':>9}  {r['status']}")
+    typer.echo(f"HTTP calls per host: {http_totals()}")
+    typer.echo(f"Rows with no closing paper: {len(targets.no_closing_paper)} "
+               f"{targets.no_closing_paper}; HUMAN_VERIFIED: YES {targets.human_verified} of "
+               f"{targets.rows} rows (provisional).")
 
 
 @app.command("gpu-check")

@@ -29,6 +29,10 @@ class DepthProfile(BaseModel):
     e4_papers_per_role: int
     e4_chunks_per_paper: int
     e4_candidates_per_paper: int
+    e5_max_gaps: int
+    pool_size: int
+    pool_citers_limit: int
+    pool_search_limit: int
 
 
 _EXTRA_CALL_PRIORITY = (
@@ -59,6 +63,10 @@ PROFILES: dict[str, DepthProfile] = {
         e4_papers_per_role=8,
         e4_chunks_per_paper=12,
         e4_candidates_per_paper=8,
+        e5_max_gaps=8,
+        pool_size=30,
+        pool_citers_limit=200,
+        pool_search_limit=25,
     ),
     "full": DepthProfile(
         name="full",
@@ -80,5 +88,9 @@ PROFILES: dict[str, DepthProfile] = {
         e4_papers_per_role=20,
         e4_chunks_per_paper=24,
         e4_candidates_per_paper=12,
+        e5_max_gaps=30,
+        pool_size=100,
+        pool_citers_limit=1000,
+        pool_search_limit=50,
     ),
 }

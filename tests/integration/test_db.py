@@ -12,7 +12,13 @@ from core.db import Base, models, repository
 from core.db.models import APPEND_ONLY_TABLES, CONTRACT_MODELS, GapVerdictRow
 from core.db.repository import AppendOnlyViolation
 from core.provenance import ProvenanceError
-from tests.factories import ALL_FACTORIES, RUN_ID, make_gap_verdict, make_paper_record
+from tests.factories import (
+    ALL_FACTORIES,
+    RUN_ID,
+    make_closure_condition,
+    make_gap_verdict,
+    make_paper_record,
+)
 
 pytestmark = pytest.mark.db
 
@@ -23,6 +29,7 @@ EXPECTED_TABLES = {
     "feasibility_profiles", "reports",
     "document_texts", "paper_metadata", "pdf_acquisitions", "citation_edges", "snapshots",
     "snapshot_papers", "document_parses",
+    "paper_available_dates", "gap_pools", "gap_pool_papers", "condition_sets",
 }
 
 
@@ -143,7 +150,8 @@ def test_orm_cannot_delete_append_only_rows(session: Session) -> None:
 
 @pytest.mark.parametrize("table", sorted(APPEND_ONLY_TABLES))
 def test_database_trigger_blocks_update_and_delete(session: Session, table: str) -> None:
-    factory = {"condition_assessments": "make_condition_assessment",
+    factory = {"closure_conditions": "make_closure_condition",
+               "condition_assessments": "make_condition_assessment",
                "gap_verdicts": "make_gap_verdict",
                "claim_assessments": "make_claim_assessment",
                "feasibility_profiles": "make_feasibility_profile"}[table]
@@ -183,3 +191,25 @@ def test_paper_record_round_trip_keeps_dates(session: Session) -> None:
     repository.insert(session, paper)
     (loaded,) = repository.load(session, PaperRecord, paper_id=paper.paper_id)
     assert loaded.published_date == paper.published_date
+
+
+def test_a_frozen_condition_cannot_be_edited_and_a_new_version_is_a_new_row(
+        session: Session) -> None:
+    """D4: a change to a frozen condition is a new version with a new condition_id."""
+    from contracts.ids import condition_id
+
+    frozen = make_closure_condition()
+    repository.insert(session, frozen)
+    row = session.scalars(select(models.ClosureConditionRow).where(
+        models.ClosureConditionRow.condition_id == frozen.condition_id)).one()
+    row.text = "edited"
+    with pytest.raises(AppendOnlyViolation):
+        session.flush()
+    session.rollback()
+    revised_text = frozen.text + " at 65B scale"
+    revised = frozen.model_copy(update={
+        "text": revised_text, "version": frozen.version + 1,
+        "condition_id": condition_id(frozen.gap_id, revised_text, frozen.version + 1)})
+    assert repository.insert(session, frozen) is True
+    assert repository.insert(session, revised) is True
+    assert count(session, models.ClosureConditionRow) == 2

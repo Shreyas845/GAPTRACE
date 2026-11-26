@@ -164,3 +164,12 @@ def test_an_offline_host_serves_cached_responses_and_never_sends_requests(
         http.get_json("https://api.example.org/works", params={"q": "new"})
     assert info.value.status is None and "offline" in str(info.value)
     assert len(calls) == 1
+
+
+def test_requests_and_cache_hits_are_counted_per_host(tmp_path: Path) -> None:
+    http = make(tmp_path, lambda request: httpx.Response(200, json={"ok": 1}), Recorder())
+    http.get_json("https://api.example.org/a")
+    http.get_json("https://api.example.org/a")  # cache hit
+    http.get_json("https://other.example.org/b")
+    assert http.request_counts == {"api.example.org": 1, "other.example.org": 1}
+    assert http.cache_hits == {"api.example.org": 1}

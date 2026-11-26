@@ -25,7 +25,9 @@ def _norm_doi(doi: str) -> str:
 class FakeScholarlyApi:
     def __init__(self, pdfs: dict[str, bytes] | None = None,
                  openalex_works: list[dict[str, Any]] | None = None,
-                 s2_rate_limited: bool = False) -> None:
+                 s2_rate_limited: bool = False,
+                 citers_of: dict[str, list[dict[str, Any]]] | None = None,
+                 arxiv_feed: str | None = None, match_search: bool = False) -> None:
         self.openalex = openalex_works or _load("openalex_works.json")["results"]
         self.openalex_citers = _load("openalex_citers_w1.json")["results"]
         self.s2_rate_limited = s2_rate_limited
@@ -34,6 +36,9 @@ class FakeScholarlyApi:
         self.crossref = {k: v for k, v in _load("crossref_works.json").items()
                          if not k.startswith("_")}
         self.pdfs = dict(pdfs or {})
+        self.citers_of: dict[str, list[dict[str, Any]]] = dict(citers_of or {})
+        self.arxiv_feed = arxiv_feed
+        self.match_search = match_search  # opt-in: keyword search filters titles
         self.requests: list[httpx.Request] = []
 
     def transport(self) -> httpx.MockTransport:
@@ -50,6 +55,10 @@ class FakeScholarlyApi:
         url, host, path = str(request.url), request.url.host, request.url.path
         if host == "api.openalex.org":
             return self._openalex(request, path)
+        if host == "export.arxiv.org":
+            if self.arxiv_feed is None:
+                return httpx.Response(503, text="no arXiv fixture")
+            return httpx.Response(200, text=self.arxiv_feed)
         if host == "api.semanticscholar.org":
             return self._s2(request, path)
         if host == "api.crossref.org":
@@ -72,23 +81,39 @@ class FakeScholarlyApi:
                 if work["doi"] and _norm_doi(work["doi"]) == doi:
                     return httpx.Response(200, json=work)
             return httpx.Response(404, json={"error": "not found"})
-        if path == "/works" and request.url.params.get("filter", "").startswith("cites:"):
-            cited = request.url.params["filter"].removeprefix("cites:")
-            works = self.openalex_citers if cited == "W9000000001" else []
+        filters = dict(f.split(":", 1) for f in request.url.params.get("filter", "").split(",")
+                       if ":" in f)
+        if path == "/works" and "cites" in filters:
+            cited = filters["cites"]
+            works = list(self.citers_of.get(cited, self.openalex_citers
+                                            if cited == "W9000000001" else []))
+            works = self._window(works, filters)
+            if request.url.params.get("sort") == "publication_date:asc":
+                works.sort(key=lambda w: w.get("publication_date") or "")
             per_page = int(request.url.params.get("per-page", "25"))
             return httpx.Response(200, json={"meta": {"count": len(works), "next_cursor": None},
                                              "results": works[:per_page]})
         if path == "/works":
-            year_filter = request.url.params.get("filter", "")
-            works = self.openalex
-            if year_filter.startswith("publication_year:"):
-                year = int(year_filter.split(":")[1])
+            works = self._window(self.openalex, filters)
+            if "publication_year" in filters:
+                year = int(filters["publication_year"])
                 works = [w for w in works if w["publication_year"] == year]
+            if self.match_search and (query := request.url.params.get("search")):
+                words = {w.lower() for w in query.split()}
+                works = [w for w in works if words & set((w.get("title") or "").lower()
+                                                         .replace("-", " ").split())]
             per_page = int(request.url.params.get("per-page", "25"))
             return httpx.Response(200, json={"meta": {"count": len(works), "next_cursor": None,
                                                       "per_page": per_page},
                                              "results": works[:per_page]})
         return httpx.Response(404)
+
+    @staticmethod
+    def _window(works: list[dict[str, Any]], filters: dict[str, str]) -> list[dict[str, Any]]:
+        start, end = filters.get("from_publication_date"), filters.get("to_publication_date")
+        return [w for w in works
+                if (start is None or (w.get("publication_date") or "") >= start)
+                and (end is None or (w.get("publication_date") or "9999") <= end)]
 
     def _s2(self, request: httpx.Request, path: str) -> httpx.Response:
         if self.s2_rate_limited:

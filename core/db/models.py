@@ -212,8 +212,12 @@ class GapObjectRow(ProvenanceMixin, Base):
 
 
 class ClosureConditionRow(ProvenanceMixin, Base):
+    """Append-only (Addendum 4 D4): a frozen condition is never edited; a change is a new
+    version with a new condition_id. `record_hash` makes re-inserting it a no-op."""
+
     __tablename__ = "closure_conditions"
     __table_args__ = (enum_check("review_state", ConditionReview),)
+    __append_only__ = True
 
     condition_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     gap_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
@@ -227,6 +231,7 @@ class ClosureConditionRow(ProvenanceMixin, Base):
     review_state: Mapped[str] = mapped_column(String(16), nullable=False)
     frozen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     version: Mapped[int] = mapped_column(Integer, nullable=False)
+    record_hash: Mapped[str | None] = mapped_column(String(64), unique=True)
 
 
 class ConditionAssessmentRow(AppendOnlyMixin, ProvenanceMixin, Base):
@@ -438,5 +443,87 @@ class SnapshotPaperRow(Base):
     relevance: Mapped[float | None] = mapped_column(Float)
 
 
+class PaperAvailableDateRow(Base):
+    """available_date per paper and resolver version (Addendum 4 D2, D-124). Append-only:
+    a new resolver version adds rows; stored paper records are never rewritten."""
+
+    __tablename__ = "paper_available_dates"
+    __append_only__ = True
+
+    paper_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    resolver_version: Mapped[str] = mapped_column(String(32), primary_key=True)
+    available_date: Mapped[date | None] = mapped_column(Date)
+    source: Mapped[str | None] = mapped_column(String(64))
+    date_suspect: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    candidates: Mapped[list[Any]] = json_list()
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
+class ConditionSetRow(Base):
+    """One freeze of a gap's conditions (Addendum 4 D4/D5): the frozen condition IDs, their
+    content hash and the outcome (`frozen` or `conditions_not_formed`). Append-only; the
+    newest set of a gap is its current one."""
+
+    __tablename__ = "condition_sets"
+    __append_only__ = True
+
+    set_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    gap_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    condition_ids: Mapped[list[Any]] = json_list()
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    outcome: Mapped[str] = mapped_column(String(32), nullable=False)
+    rule_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    generator: Mapped[str | None] = mapped_column(String(128))
+    critic: Mapped[str | None] = mapped_column(String(128))
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False)
+    frozen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    is_mock: Mapped[bool] = mapped_column(Boolean, nullable=False)
+
+
+class GapPoolRow(Base):
+    """A closure-candidate pool for one gap up to `as_of_max` (Addendum 4 D6). Append-only."""
+
+    __tablename__ = "gap_pools"
+    __append_only__ = True
+
+    pool_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    gap_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    as_of_max: Mapped[date] = mapped_column(Date, nullable=False)
+    window_start: Mapped[date | None] = mapped_column(Date)
+    profile: Mapped[str] = mapped_column(String(16), nullable=False)
+    condition_ids: Mapped[list[Any]] = json_list()
+    coverage: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    chunker_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    date_resolver_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    is_mock: Mapped[bool] = mapped_column(Boolean, nullable=False)
+
+
+class GapPoolPaperRow(Base):
+    """One candidate of a gap pool: where it came from, its rank and whether it was kept."""
+
+    __tablename__ = "gap_pool_papers"
+    __append_only__ = True
+
+    pool_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    paper_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    sources: Mapped[list[Any]] = json_list()
+    rank: Mapped[int | None] = mapped_column(Integer)
+    score: Mapped[float | None] = mapped_column(Float)
+    selected: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    available_date: Mapped[date | None] = mapped_column(Date)
+    date_suspect: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    abstract_only: Mapped[bool | None] = mapped_column(Boolean)
+    document_id: Mapped[str | None] = mapped_column(String(64))
+
+
 IMMUTABLE_INTERNAL_TABLES = frozenset({DocumentTextRow.__tablename__,
-                                       DocumentParseRow.__tablename__})
+                                       DocumentParseRow.__tablename__,
+                                       PaperAvailableDateRow.__tablename__,
+                                       ConditionSetRow.__tablename__,
+                                       GapPoolRow.__tablename__,
+                                       GapPoolPaperRow.__tablename__})

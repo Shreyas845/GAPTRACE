@@ -231,5 +231,32 @@ def load_gap_rows(directory: Path) -> LoadResult[GapRow]:
     return _load(directory, "gaprows_*.csv", GAP_COLUMNS, "row_id", _gap)
 
 
+@dataclass(frozen=True)
+class GapRowInput:
+    """The only fields of a dev gap row that non-eval code may read (Addendum 4 D1, A2):
+    the source paper, the gap quote and the source year. The gold answer fields
+    (closing paper, its date, the status guess and what it shows) are not carried."""
+
+    row_id: str
+    source_paper: PaperRef
+    gap_quote: str
+    source_year: int
+
+
+GOLD_ANSWER_FIELDS = ("closing_paper", "closing_paper_date", "status_guess",
+                      "what_closing_paper_shows")
+
+
+def gap_row_ids(directory: Path) -> list[str]:
+    return [row.row_id for row in load_gap_rows(directory).valid]
+
+
+def gap_row_input(directory: Path, row_id: str) -> GapRowInput | None:
+    for row in load_gap_rows(directory).valid:
+        if row.row_id == row_id:
+            return GapRowInput(row.row_id, row.source_paper, row.gap_quote, row.source_year)
+    return None
+
+
 def load_ideas(directory: Path) -> LoadResult[IdeaRow]:
     return _load(directory, "ideas_*.csv", IDEA_COLUMNS, "idea_id", _idea)
