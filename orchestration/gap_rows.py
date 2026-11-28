@@ -31,7 +31,7 @@ from core.db.models import (
 from core.llm import LLMClient
 from engines.common import EngineContext
 from engines.e2_corpus.date_store import load_available_dates, resolve_dates
-from engines.e2_corpus.retrieval import SnapshotRetriever
+from engines.e2_corpus.paper_text import DbPaperText, stored_paper
 from engines.e5_verify.conditions import (
     RULE_VERSION,
     ConditionSet,
@@ -52,6 +52,8 @@ class PreparedGap:
     quote_gap: QuoteGap
     conditions: ConditionSet | None = None
     stored_frozen: list[ClosureCondition] = field(default_factory=list)
+    source_text: str = ""
+    previous_frozen: list[ClosureCondition] = field(default_factory=list)
 
     @property
     def gap(self) -> GapObject:
@@ -73,14 +75,17 @@ def find_source(engine: Engine, ref: PaperRef,
             query = query.where(SnapshotPaperRow.snapshot_id == snapshot_id)
         hit = session.execute(query.limit(1)).first()
         if hit is None:
-            return None
+            if snapshot_id:
+                return None
+            record = stored_paper(engine, ref.kind, ref.value)
+            return ("direct", record) if record is not None else None
         record = repository.load_in(session, PaperRecord, "paper_id", [hit[1]])[0]
     return hit[0], record
 
 
-def prepare_gap(ctx: EngineContext, engine: Engine, retriever: SnapshotRetriever,
-                row: GapRowInput, source: PaperRecord, *, arxiv: Any, today: date
-                ) -> PreparedGap:
+def prepare_gap(ctx: EngineContext, engine: Engine, texts: DbPaperText,
+                row: GapRowInput, source: PaperRecord, *, arxiv: Any, today: date,
+                label: str = "direct") -> PreparedGap:
     """Part A2: the gap from the row's quote, with t0 = the source's available_date."""
     dates = load_available_dates(engine, [source.paper_id])
     if source.paper_id not in dates:
@@ -91,10 +96,11 @@ def prepare_gap(ctx: EngineContext, engine: Engine, retriever: SnapshotRetriever
         t0, t0_source = available, "available_date"
     else:
         t0, t0_source = date(row.source_year, 1, 1), "source_year"
-    chunks = retriever.paper_chunks(source.paper_id)
-    quote_gap = gap_from_quote(ctx, source, chunks, retriever.canonical_text, row.gap_quote,
+    chunks = texts.paper_chunks(source.paper_id)
+    quote_gap = gap_from_quote(ctx, source, chunks, texts.canonical_text, row.gap_quote,
                                t0=t0, origin=f"dev row {row.row_id}")
-    return PreparedGap(row.row_id, retriever.snapshot_id, source, t0, t0_source, quote_gap)
+    return PreparedGap(row.row_id, label, source, t0, t0_source, quote_gap,
+                       source_text=texts.full_text(source.paper_id))
 
 
 def latest_condition_set(engine: Engine, gap_id: str) -> ConditionSetRow | None:
@@ -116,13 +122,16 @@ def stored_frozen_conditions(engine: Engine, gap_id: str) -> list[ClosureConditi
 
 
 def freeze_conditions(ctx: EngineContext, engine: Engine, prepared: PreparedGap,
-                      llm: LLMClient) -> PreparedGap:
+                      llm: LLMClient, *, grounded: bool = True) -> PreparedGap:
     """Part B: draft, review and freeze; store the gap, its evidence and every condition
     (FROZEN and REJECTED) before anything can retrieve closure candidates (D4)."""
     gap = prepared.gap
-    prepared.conditions = form_conditions(ctx, gap, prepared.quote_gap.evidence.quote
-                                          if prepared.quote_gap.evidence else gap.statement,
-                                          prepared.source.title, llm, now=ctx.clock())
+    prepared.previous_frozen = stored_frozen_conditions(engine, gap.gap_id)
+    version = max((c.version for c in prepared.previous_frozen), default=0) + 1
+    prepared.conditions = form_conditions(
+        ctx, gap, prepared.quote_gap.evidence.quote if prepared.quote_gap.evidence
+        else gap.statement, prepared.source.title, llm, now=ctx.clock(),
+        source_text=prepared.source_text if grounded else None, version=version)
     records: list[Any] = [gap, *prepared.conditions.records]
     if prepared.quote_gap.evidence is not None:
         records.insert(0, prepared.quote_gap.evidence)

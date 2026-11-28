@@ -41,7 +41,7 @@ from engines.common import (  # re-exported: the guard is shared with E2
 
 ENGINE = "e5_verify"
 VERSION = "0.4.0"
-RULE_VERSION = "conditions-2"  # conditions-1 + qualifier-aware duplicates (D-134)
+RULE_VERSION = "conditions-3"  # + qualifier-aware duplicates (D-134), grounding (D-150)
 GENERATOR_PROMPT = ("e5_conditions", "v1")
 CRITIC_PROMPT = ("e5_condition_critic", "v1")
 MAX_CONDITIONS = 4
@@ -134,9 +134,32 @@ def is_duplicate(text: str, sibling: str) -> bool:
     return bool(mine) and mine <= content_tokens(sibling)
 
 
+_NUMBER = re.compile(r"(?<![A-Za-z0-9.])\d+(?:\.\d+)?(?:[A-Za-z%]+|-bits?)?")
+_NAME = re.compile(r"(?<![A-Za-z0-9])[A-Z][A-Za-z0-9]*(?:[A-Z][A-Za-z0-9]*|\d[A-Za-z0-9]*)"
+                   r"(?:-[A-Za-z0-9]+)*")
+
+
+def condition_qualifiers(text: str) -> list[str]:
+    """Numbers with units or sizes (8k, 65B, 48GB, 3-bit) and dataset or model names
+    (acronyms, CamelCase, letter-digit mixes: MMLU, LayerNorm, GSM8K), lower-cased, in text
+    order."""
+    found = sorted([(m.start(), m.group(0)) for m in _NUMBER.finditer(text)]
+                   + [(m.start(), m.group(0)) for m in _NAME.finditer(text)])
+    return list(dict.fromkeys(q.lower() for _, q in found))
+
+
+def ungrounded_qualifiers(condition: str, grounding_text: str) -> list[str]:
+    """V11: the condition's qualifiers that appear neither in the gap quote nor in the
+    source paper's text (case-insensitive, whole tokens)."""
+    haystack = grounding_text.lower()
+    return [q for q in condition_qualifiers(condition)
+            if not re.search(rf"(?<![a-z0-9]){re.escape(q)}(?![a-z0-9])", haystack)]
+
+
 def validate_drafts(drafts: Sequence[ConditionDraft], gap_statement: str,
-                    attempt: int = 1) -> list[Review]:
-    """D5's deterministic checks, in order; a draft that passes all of them is VALIDATED."""
+                    attempt: int = 1, *, grounding_text: str | None = None) -> list[Review]:
+    """D5's deterministic checks plus V11 grounding, in order; a draft that passes all of
+    them is VALIDATED. Grounding applies when the quote and source text are given."""
     reviews: list[Review] = []
     for i, draft in enumerate(drafts):
         text = " ".join(draft.text.split())
@@ -148,6 +171,9 @@ def validate_drafts(drafts: Sequence[ConditionDraft], gap_statement: str,
             reasons.append(f"too_long:{words}_words")
         elif (score := jaccard(text, gap_statement)) >= COPY_JACCARD:
             reasons.append(f"copies_gap:jaccard={score:.2f}")
+        elif grounding_text is not None and (
+                missing := ungrounded_qualifiers(text, grounding_text)):
+            reasons.append(f"ungrounded_qualifier:{','.join(missing)}")
         else:
             sibling = next((r.index for r in reviews if r.state == "VALIDATED"
                             and is_duplicate(text, r.draft.text)), None)
@@ -182,7 +208,8 @@ def _feedback(reviews: Sequence[Review]) -> str:
 
 def _condition(ctx: EngineContext, gap: GapObject, draft: ConditionDraft, state: str,
                frozen_at: datetime | None, version: int | str) -> ClosureCondition:
-    numeric = version if isinstance(version, int) else 1
+    numeric = version if isinstance(version, int) else (
+        int(version[1:].split("-", 1)[0]) if version.startswith("v") else 1)
     return ClosureCondition(
         condition_id=condition_id(gap.gap_id, draft.text, version), gap_id=gap.gap_id,
         text=draft.text, scope=draft.scope, setting=draft.setting, metric=draft.metric,
@@ -197,7 +224,10 @@ def content_hash(conditions: Sequence[ClosureCondition]) -> str:
 
 
 def form_conditions(ctx: EngineContext, gap: GapObject, gap_quote: str, source_title: str,
-                    llm: LLMClient, *, now: datetime) -> ConditionSet:
+                    llm: LLMClient, *, now: datetime, source_text: str | None = None,
+                    version: int = 1) -> ConditionSet:
+    """`source_text` turns on V11 grounding (quote + source text); `version` numbers a new
+    condition set for the gap (old frozen versions stay stored)."""
     generator_prompt = load_prompt(*GENERATOR_PROMPT)
     critic_prompt = load_prompt(*CRITIC_PROMPT)
     reviews: list[Review] = []
@@ -220,7 +250,9 @@ def form_conditions(ctx: EngineContext, gap: GapObject, gap_quote: str, source_t
                 break
             continue
         generator = f"{drafted.provider}/{drafted.model}"
-        round_reviews = validate_drafts(drafted.value.conditions, gap.statement, attempt)
+        round_reviews = validate_drafts(
+            drafted.value.conditions, gap.statement, attempt,
+            grounding_text=None if source_text is None else f"{gap_quote} {source_text}")
         critic_content = critic_prompt.render(
             source_title=source_title, gap_statement=gap.statement,
             conditions_json=json.dumps([{"index": r.index, "text": r.draft.text}
@@ -241,11 +273,12 @@ def form_conditions(ctx: EngineContext, gap: GapObject, gap_quote: str, source_t
         if validated:
             break
         feedback = _feedback(round_reviews)
-    frozen = [_condition(ctx, gap, r.draft, ConditionReview.FROZEN.value, now, 1)
+    frozen = [_condition(ctx, gap, r.draft, ConditionReview.FROZEN.value, now, version)
               for r in validated]
     rejected = [_condition(ctx, gap, r.draft, ConditionReview.REJECTED.value, None,
-                           f"rejected-{r.attempt}") for r in reviews if r.state == "REJECTED"
-                and r.draft.text]
+                           f"v{version}-rejected-{r.attempt}" if version > 1
+                           else f"rejected-{r.attempt}")
+                for r in reviews if r.state == "REJECTED" and r.draft.text]
     return ConditionSet(
         gap_id=gap.gap_id, outcome="frozen" if frozen else "conditions_not_formed",
         frozen=frozen, rejected=list({c.condition_id: c for c in rejected}.values()),
@@ -268,8 +301,8 @@ def revise_condition(ctx: EngineContext, frozen: ClosureCondition, new_text: str
 
 __all__ = ["ConditionDraft", "ConditionDrafts", "ConditionSet", "ConditionsNotFrozen",
            "CriticNote", "CriticNotes", "Review", "assert_frozen_for_retrieval",
-           "content_hash", "form_conditions", "qualifier_coverage", "revise_condition",
-           "validate_drafts"]
+           "condition_qualifiers", "content_hash", "form_conditions", "qualifier_coverage",
+           "revise_condition", "ungrounded_qualifiers", "validate_drafts"]
 
 
 def frozen_records(sets: Sequence[ConditionSet]) -> list[dict[str, Any]]:

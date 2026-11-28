@@ -1,5 +1,6 @@
 """Builds real HTTP, scholarly and model clients from settings (no network until used)."""
 
+import sys
 from collections import Counter
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from adapters.scholarly.openalex import OpenAlexClient
 from adapters.scholarly.semantic_scholar import SemanticScholarClient
 from core.config import PROVIDER_NAMES, Settings
 from core.llm import LLMCache, LLMClient, QuotaScheduler, UsageLog
+from core.llm.pinning import check_pinned_models
 
 _HTTP_CLIENTS: list[CachedHttp] = []
 
@@ -54,10 +56,22 @@ def make_scholarly_clients(settings: Settings, http: CachedHttp) -> tuple[
     )
 
 
-def make_llm(settings: Settings, *, max_calls: int | None, command: str) -> LLMClient:
+_PINS_CHECKED: set[tuple[str, str]] = set()
+
+
+def make_llm(settings: Settings, *, max_calls: int | None, command: str,
+             check_models: bool = True) -> LLMClient:
     """The real client: every provider in .env, a disk cache, the quota state file and the
-    shared usage ledger. Providers without a key or model are skipped and recorded."""
-    return LLMClient([settings.provider_config(n) for n in PROVIDER_NAMES],
+    shared usage ledger. Providers without a key or model are skipped and recorded. Unless
+    `check_models` is off, every pinned model is first checked against the provider's model
+    list (D-158) and a retired pin stops the command with PinnedModelMissing."""
+    configs = [settings.provider_config(n) for n in PROVIDER_NAMES]
+    pins = {(c.name, c.model) for c in configs if c.keys and c.model}
+    if check_models and not pins <= _PINS_CHECKED:
+        for note in check_pinned_models(configs):
+            print(f"Note: {note}", file=sys.stderr)
+        _PINS_CHECKED.update(pins)
+    return LLMClient(configs,
                      cache=LLMCache(settings.cache_dir),
                      scheduler=QuotaScheduler(state_path=settings.cache_dir / "llm" / "quota.json"),
                      usage=UsageLog(ledger_path=usage_ledger(settings), command=command),

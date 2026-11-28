@@ -180,3 +180,44 @@ def test_a_sibling_that_only_drops_words_is_a_duplicate() -> None:
     reviews = validate_drafts([ConditionDraft.model_validate(longer),
                                ConditionDraft.model_validate(shorter)], GAP_TEXT)
     assert [r.state for r in reviews] == ["VALIDATED", "REJECTED"]
+
+
+# --- V11: qualifier grounding (D-150) -------------------------------------------------------
+
+from engines.e5_verify.conditions import ungrounded_qualifiers  # noqa: E402
+
+TH_G06_QUOTE = ("In particular, performance is often lowest when models must use information "
+                "in the middle of long input contexts.")
+TH_G06_SOURCE = ("We analyze language model performance on multi-document question answering "
+                 "and key-value retrieval as the position of relevant information changes.")
+
+
+def test_invented_context_lengths_are_rejected_as_ungrounded() -> None:
+    """TH-G06: the generator invented 8k- and 16k-token contexts; neither is in the quote or
+    the source text, so both conditions are REJECTED deterministically."""
+    drafts = [ConditionDraft.model_validate(d(
+        "reports accuracy on a benchmark where the target information appears in the middle "
+        "of an 8k-token context and compares it with standard transformer baselines")),
+        ConditionDraft.model_validate(d(
+            "measures perplexity improvement for predicting middle-section tokens in a "
+            "16k-token passage, compared against a model lacking long-range attention")),
+        ConditionDraft.model_validate(d(
+            "reports accuracy when relevant information is placed in the middle of long input "
+            "contexts and compares it with information at the beginning"))]
+    reviews = validate_drafts(drafts, TH_G06_QUOTE, grounding_text=TH_G06_QUOTE + " " +
+                              TH_G06_SOURCE)
+    assert [r.state for r in reviews] == ["REJECTED", "REJECTED", "VALIDATED"]
+    assert reviews[0].reasons == ["ungrounded_qualifier:8k"]
+    assert reviews[1].reasons == ["ungrounded_qualifier:16k"]
+
+
+def test_qualifiers_found_in_the_source_text_are_grounded_case_insensitively() -> None:
+    source = "QLoRA finetunes 65B models on one 48GB GPU and matches 16-bit finetuning on MMLU."
+    assert ungrounded_qualifiers("QLoRA at 65b on MMLU with 16-bit baselines", source) == []
+    assert ungrounded_qualifiers("QLoRA at 70B on GSM8K", source) == ["70b", "gsm8k"]
+
+
+def test_without_grounding_text_the_check_is_not_applied() -> None:
+    reviews = validate_drafts([ConditionDraft.model_validate(d(
+        "reports accuracy in the middle of an 8k-token context window"))], TH_G06_QUOTE)
+    assert reviews[0].state == "VALIDATED"

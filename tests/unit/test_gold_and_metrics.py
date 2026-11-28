@@ -69,7 +69,9 @@ def test_invalid_rows_are_reported_without_failing(tmp_path: Path) -> None:
     errors = {r.row_id: r.errors for r in result.invalid}
     assert "gap_type" in errors["G4"][0]
     assert "confidence" in errors["G5"][0]
-    assert "source_paper_id" in errors["G6"][0]
+    # Since Phase 4B 0.2 a row whose source is not an arXiv ID or DOI is a skipped
+    # placeholder, not an invalid row.
+    assert "source_paper_id" in {s.row_id: s.errors for s in result.skipped}["G6"][0]
     assert "closing_paper_date" in errors["G7"][0]
     assert "domain" in errors["G8"][0]
     assert any("duplicate row_id" in e for e in errors["G1"])
@@ -123,3 +125,27 @@ def test_metrics_on_toy_rankings() -> None:
     assert ndcg_at_k(ranked, relevant, 4) == pytest.approx(dcg / ideal)
     assert ndcg_at_k(["x"], set(), 5) == 0.0
     assert recall_at_k([], set(), 5) == 0.0
+
+
+def test_placeholder_rows_are_skipped_and_counted_not_rejected(tmp_path: Path) -> None:
+    """Phase 4B 0.2: template rows without a real source ID or quote are skipped."""
+    from eval.gold_loaders import GAP_COLUMNS, gold_summary, load_gap_rows
+
+    rows = [
+        'XX-G01,X,scm,arXiv:2005.00001,2020,"A real quote of a gap.",4,EXPLICIT,'
+        'arXiv:2109.00004,20-09-2021,Shows it.,PARTIALLY_ADDRESSED,2,'
+        '"AI_DRAFTED: YES. HUMAN_VERIFIED: NO"',
+        'XX-G02,X,scm,<paste arXiv id>,2020,"Quote.",4,EXPLICIT,NONE_FOUND,,,OPEN,2,template',
+        'XX-G03,X,scm,arXiv:2005.00002,2020,,4,EXPLICIT,NONE_FOUND,,,OPEN,2,empty quote',
+        'XX-G04,X,scm,arXiv:2005.00003,2020,"Another quote.",4,EXPLICIT,NONE_FOUND,,,UNSURE,1,'
+        '"HUMAN_VERIFIED: YES, X, 2026-11-27"',
+    ]
+    (tmp_path / "gaprows_x.csv").write_text(",".join(GAP_COLUMNS) + "\n" + "\n".join(rows)
+                                            + "\n", encoding="utf-8")
+    loaded = load_gap_rows(tmp_path)
+    assert [r.row_id for r in loaded.valid] == ["XX-G01", "XX-G04"]
+    assert [s.row_id for s in loaded.skipped] == ["XX-G02", "XX-G03"]
+    assert loaded.invalid == []
+    summary = gold_summary(loaded.valid, loaded.skipped)
+    assert summary == {"rows": 2, "skipped_placeholders": 2, "unsure": 1,
+                       "confidence_1": 1, "ai_drafted": 1, "human_verified": 1}

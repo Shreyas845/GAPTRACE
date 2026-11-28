@@ -27,8 +27,6 @@ from engines import (
     e1_idea,
     e2_corpus,
     e3_landscape,
-    e4_evidence,
-    e5_verify,
     e6_align,
     e7_feasibility,
     e8_report,
@@ -44,6 +42,7 @@ from engines.e4_evidence.roles import (
 )
 from engines.e5_verify import conditions as e5_conditions
 from engines.e5_verify import formation as e5_formation
+from engines.e5_verify import verify as e5_assess
 from orchestration.deps import EngineDeps
 from orchestration.state import RunState
 
@@ -121,8 +120,48 @@ def pending_gaps(state: RunState, round_: int) -> list[GapObject]:
     if round_ == 0:
         return list(state["gaps"])
     latest = latest_verdicts(state["verdicts"])
-    return [g for g in state["gaps"]
-            if latest[g.gap_id].status == GapStatus.UNDETERMINED.value]
+    return [g for g in state["gaps"] if g.gap_id in latest
+            and latest[g.gap_id].status == GapStatus.UNDETERMINED.value]
+
+
+def graph_passages(state: RunState, conditions: Sequence[Any], deps: EngineDeps,
+                   exclude_papers: Sequence[str] = ()) -> tuple[dict[str, list[Any]], Any]:
+    """Each condition's passages from this run's closure hits (query -> condition), best
+    rerank first, `passages_per_condition` at most, and the coverage counts V4 reads."""
+    from engines.e5_verify.rules import CoverageRecord
+    from engines.e5_verify.verify import Passage
+
+    k = deps.profile.passages_per_condition
+    meta = getattr(deps.retriever, "papers", {})
+    out: dict[str, list[Any]] = {}
+    channels: set[str] = set()
+    full_text: set[str] = set()
+    for cond in conditions:
+        qids = {q for q, c in state["query_conditions"].items() if c == cond.condition_id}
+        hits = [h for h in state["hits"] if h.query_id in qids and h.chunk_id in state["chunks"]]
+        hits.sort(key=lambda h: (-(h.rerank_score or 0.0), h.rrf_rank or 0, h.chunk_id))
+        seen: set[str] = set()
+        chosen = []
+        for h in hits:
+            if h.chunk_id in seen or h.paper_id in exclude_papers:  # V2: not the source
+                continue
+            seen.add(h.chunk_id)
+            chunk = state["chunks"][h.chunk_id]
+            doc = state["documents"].get(chunk.document_id)
+            abstract_only = doc is None or not doc.has_full_text
+            channels.add(h.channel)
+            if not abstract_only:
+                full_text.add(h.paper_id)
+            chosen.append(Passage(chunk, state["papers"][h.paper_id], h.rerank_score or 0.0,
+                                  abstract_only, getattr(meta.get(h.paper_id), "available", None),
+                                  h.channel == "citation"))
+            if len(chosen) >= k:
+                break
+        out[cond.condition_id] = chosen
+    coverage = CoverageRecord(full_text_papers=len(full_text),
+                              passages_per_condition={c: len(v) for c, v in out.items()},
+                              sources_used=len(channels), affecting_skips=[])
+    return out, coverage
 
 
 def build_graph(deps: EngineDeps) -> Any:
@@ -160,14 +199,9 @@ def build_graph(deps: EngineDeps) -> Any:
                 "records": new}
 
     def closure_extract_node(state: RunState) -> dict[str, Any]:
-        """Closure candidates keep the Phase 1 cue stub until E5 is built (Phase 4)."""
-        closure_roles = [r for r in state["roles"] if r.role == "CLOSURE_CANDIDATE"]
-        evidence, done = e4_evidence.extract(ctx(state), state["chunks"].values(),
-                                             closure_roles, state["documents"],
-                                             state["extracted"])
-        new = [e for e in evidence if e.evidence_id not in state["evidence"]]
-        return {"evidence": {**state["evidence"], **{e.evidence_id: e for e in new}},
-                "extracted": done, "records": new}
+        """Since Phase 4B the closure extraction runs inside E5 (one batched E4 call per
+        condition over the passages it assesses); this step only keeps the graph's shape."""
+        return {}
 
     def form_node(state: RunState) -> dict[str, Any]:
         """E5 Part A and B: gaps from verified GAP_SOURCE evidence, then conditions drafted,
@@ -218,14 +252,42 @@ def build_graph(deps: EngineDeps) -> Any:
         }
 
     def verify_node(state: RunState) -> dict[str, Any]:
+        """E5 (Phase 4B): passages from this run's closure retrieval, features from the LLM
+        and NLI, states and statuses from the rules. An incomplete assessment (budget or
+        quota) gives no verdict and the gap leaves the retry loop (V10)."""
+        context = ctx(state)
         round_ = state["closure_round"]
-        assessments, verdicts = e5_verify.verify_gaps(
-            ctx(state), round_, pending_gaps(state, round_), state["conditions"],
-            list(state["evidence"].values()), state["hits"], state["query_conditions"],
-            state["papers"], deps.nli)
+        assessments: list[Any] = []
+        verdicts: list[Any] = []
+        evidence: list[Any] = []
+        incomplete = dict(state.get("incomplete_gaps", {}))
+        for gap in pending_gaps(state, round_):
+            if gap.gap_id in incomplete:
+                continue
+            conds = [c for c in state["conditions"] if c.gap_id == gap.gap_id]
+            passages, coverage = graph_passages(state, conds, deps, gap.source_paper_ids)
+            source = state["papers"].get(gap.source_paper_ids[0]) if gap.source_paper_ids \
+                else None
+            result = e5_assess.assess_gap(
+                context, gap, conds, passages, coverage, source.title if source else "",
+                deps.retriever.canonical_text, deps.llm, deps.nli, deps.profile.e5,
+                samples=3 if deps.profile.name == "full" else 1,
+                second_opinion_for_all=deps.profile.name == "full")
+            if result.incomplete:
+                incomplete[gap.gap_id] = result.incomplete
+                continue
+            found, verdict = e5_assess.verdict_records(context, result, search_rounds=round_,
+                                                       notes={"coverage": coverage.__dict__})
+            assessments += found
+            verdicts += [verdict] if verdict else []
+            evidence += result.evidence
+        new_evidence = [e for e in {x.evidence_id: x for x in evidence}.values()
+                        if e.evidence_id not in state["evidence"]]
         return {"assessments": [*state["assessments"], *assessments],
                 "verdicts": [*state["verdicts"], *verdicts],
-                "records": [*assessments, *verdicts]}
+                "evidence": {**state["evidence"], **{e.evidence_id: e for e in new_evidence}},
+                "incomplete_gaps": incomplete,
+                "records": [*new_evidence, *assessments, *verdicts]}
 
     def route_after_verify(state: RunState) -> str:
         latest = latest_verdicts(state["verdicts"])

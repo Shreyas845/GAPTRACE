@@ -8,7 +8,9 @@ from typing import Literal
 Role = Literal["bulk", "long_public", "fallback", "second_opinion"]
 Sensitivity = Literal["public", "private"]
 
-PRIVATE_FORBIDDEN = frozenset({"google_ai_studio"})
+# Private prompts contain the user's idea. Google AI Studio (C4) and OpenRouter (D-159: free
+# models, used for gap verification only) never receive them.
+PRIVATE_FORBIDDEN = frozenset({"google_ai_studio", "openrouter"})
 
 ROLE_ORDER: dict[str, tuple[str, ...]] = {
     "bulk": ("groq", "cerebras", "openrouter", "google_ai_studio"),
@@ -21,8 +23,8 @@ ROLE_ORDER: dict[str, tuple[str, ...]] = {
 def provider_order(role: str, sensitivity: str, *, available: Sequence[str],
                    exclude: Iterable[str] = ()) -> list[str]:
     """Providers to try, in order. Private prompts (they contain the user's idea) never go
-    to Google AI Studio; `exclude` removes e.g. the first answer's provider for a second
-    opinion. Providers not listed for the role keep their configured order at the end."""
+    to Google AI Studio or OpenRouter; `exclude` removes e.g. the first answer's provider for
+    a second opinion. Providers not listed for the role keep their configured order at the end."""
     if sensitivity not in ("public", "private"):
         raise ValueError(f"unknown sensitivity {sensitivity!r}")
     banned = set(exclude) | (PRIVATE_FORBIDDEN if sensitivity == "private" else set())

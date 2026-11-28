@@ -191,7 +191,7 @@ uv run gaptrace eval-e4 --llm real
 uv run gaptrace eval-e1 --llm real
 ```
 
-A run with the real LLM needs a snapshot (E5-E8 are still stubs, so export stays refused):
+A run with the real LLM needs a snapshot (E6-E8 are still stubs, so export stays refused):
 
 ```powershell
 uv run gaptrace run --idea-file tests/fixtures/idea_rag.txt --as-of 2026-12-01 --snapshot S-e14238c228f2ad55 --llm real
@@ -233,4 +233,33 @@ Score stored pools of an earlier pool version (row=pool ID), for example the `po
 
 ```powershell
 uv run gaptrace eval-pool --pool TH-G02=GP-92bbd5f61e3155e5 --pool TH-G06=GP-e367c2741dec6484
+```
+
+### Verification (E5) and its evaluation (Phase 4B)
+
+Counts of the dev gold set (rows, skipped placeholders, UNSURE, confidence 1, AI_DRAFTED,
+HUMAN_VERIFIED):
+
+```powershell
+uv run gaptrace gold-check
+```
+
+Run E5 for one dev gap at one date (the verdict and its evidence are appended, never
+overwritten; `--max-calls` is the LLM budget, default 600):
+
+```powershell
+uv run gaptrace verify-gap --gap-row TH-G06 --as-of 2024-05-25 --llm real --max-calls 600
+```
+
+Print the stored verdicts of a dev gap with their quotes and offsets:
+
+```powershell
+uv run gaptrace show-verdict --gap-row TH-G06 --as-of 2024-05-25
+```
+
+Evaluate E5 before and after each closing paper, with baselines B1-B3, ablations and call
+counts (gold is read only here; stored verdicts are reused, so the command resumes):
+
+```powershell
+uv run gaptrace eval-e5 --llm real --max-calls 600
 ```

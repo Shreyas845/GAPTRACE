@@ -21,13 +21,19 @@ from engines.e2_corpus.retrieval import Retriever, SnapshotRetriever
 from engines.e4_evidence.mock import mock_closure_items, mock_competitor_items, mock_gap_items
 from engines.e4_evidence.roles import ClosureItems, CompetitorItems, GapItems
 from engines.e5_verify.conditions import ConditionDrafts, CriticNotes
-from engines.e5_verify.conditions.mock import mock_condition_drafts, mock_critic_notes
+from engines.e5_verify.conditions.mock import (
+    mock_condition_drafts,
+    mock_critic_notes,
+    mock_second_opinion,
+)
+from engines.e5_verify.verify import SecondOpinion
 
 MOCK_RESPONDERS: dict[Any, Any] = {E1Output: mock_e1_output, GapItems: mock_gap_items,
                                    CompetitorItems: mock_competitor_items,
                                    ClosureItems: mock_closure_items,
                                    ConditionDrafts: mock_condition_drafts,
-                                   CriticNotes: mock_critic_notes}
+                                   CriticNotes: mock_critic_notes,
+                                   SecondOpinion: mock_second_opinion}
 
 
 @dataclass

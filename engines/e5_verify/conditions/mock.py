@@ -34,3 +34,12 @@ def mock_critic_notes(messages: Sequence[dict[str, str]]) -> dict[str, Any]:
         content else []
     return {"notes": [{"index": i["index"], "checkable": True, "keeps_qualifiers": True,
                        "note": "ok"} for i in items]}
+
+
+def mock_second_opinion(messages: Sequence[dict[str, str]]) -> dict[str, Any]:
+    """Offline second opinion: "partial" always, so mock runs never reach MET by agreement."""
+    return {"verdict": "partial", "reason": "mock second opinion"}
+
+
+def mock_b2_status(messages: Sequence[dict[str, str]]) -> dict[str, Any]:
+    return {"status": "UNDETERMINED", "reason": "mock baseline"}

@@ -331,3 +331,77 @@ def extract_closure_evidence(ctx: EngineContext, paper: PaperRecord, chunks: Seq
                      f"strength={item.strength}; condition={condition_id}; "
                      f"describes_source_paper={flag}", item.confidence)
     return list(verifier.records.values()), stats
+
+
+@dataclass(frozen=True)
+class ClosurePassage:
+    """One passage offered to the batched closure extraction (Phase 4B, E5 input)."""
+
+    chunk: Chunk
+    paper: PaperRecord
+    abstract_only: bool
+
+
+@dataclass(frozen=True)
+class ClosureFinding:
+    item: ClosureItem
+    evidence: EvidenceRecord | None  # None when the quote could not be verified
+    case_folded: bool
+
+
+@dataclass
+class ClosureBatch:
+    findings: dict[int, ClosureFinding]
+    provider: str | None
+    model: str | None
+    failed: str | None
+    stats: E4Stats
+
+
+def extract_closure_batch(ctx: EngineContext, passages: Sequence[ClosurePassage],
+                          condition_id: str, condition_text: str, source_title: str,
+                          text_of: TextOf, llm: LLMClient, *, max_items: int = 12,
+                          sample_index: int = 0, temperature: float = 0.0) -> ClosureBatch:
+    """One LLM call for all passages of one condition, from several papers. Each quote is
+    verified against its own paper's canonical text (C3/D3); at most one finding per
+    passage. CallBudgetExhausted and NoProviderAvailable propagate (the run is incomplete,
+    V10); a validation failure is returned as `failed`."""
+    stats = E4Stats(papers=len({p.paper.paper_id for p in passages}))
+    if not passages:
+        return ClosureBatch({}, None, None, None, stats)
+    prompt = load_prompt("e4_closure_batch", "v1")
+    ids = {f"p{i + 1}": i for i in range(len(passages))}
+    payload = [{"id": pid, "paper": passages[i].paper.title, "section": passages[i].chunk.section,
+                "text": passages[i].chunk.text} for pid, i in ids.items()]
+    content = prompt.render(condition_text=condition_text, source_title=source_title,
+                            max_items=str(max_items),
+                            passages_json=json.dumps(payload, ensure_ascii=False, indent=1))
+    role = "long_public" if len(content) > LONG_PROMPT_CHARS else "bulk"
+    stats.llm_calls += 1
+    try:
+        result = llm.structured([{"role": "user", "content": content}], ClosureItems,
+                                schema_version="e4-closure-batch-v1", temperature=temperature,
+                                sample_index=sample_index, role=role, sensitivity="public",
+                                prompt=prompt, max_tokens=3000)
+    except LLMValidationError as exc:
+        stats.llm_failures += 1
+        return ClosureBatch({}, None, None, f"{type(exc).__name__}: {exc}"[:200], stats)
+    extractor = _extractor(prompt, "closure")
+    findings: dict[int, ClosureFinding] = {}
+    for item in result.value.items[:max_items]:
+        index = ids.get(item.passage_id)
+        if index is None or index in findings:
+            stats.proposed += 1
+            stats.dropped_unverified += 1
+            continue
+        passage = passages[index]
+        verifier = _Verifier(ctx, passage.paper, [passage.chunk], text_of, stats, extractor,
+                             passage.abstract_only)
+        flag = "true" if item.describes_source_paper else "false"
+        verifier.add(passage.chunk, item.quote, EvidenceType.RESULT,
+                     f"strength={item.strength}; condition={condition_id}; "
+                     f"describes_source_paper={flag}", item.confidence)
+        record = next(iter(verifier.records.values()), None)
+        findings[index] = ClosureFinding(item, record, bool(
+            record and record.evidence_id in stats.case_folded_ids))
+    return ClosureBatch(findings, result.provider, result.model, None, stats)

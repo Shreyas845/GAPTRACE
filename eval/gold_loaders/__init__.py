@@ -84,6 +84,7 @@ class LoadResult[T]:
     valid: list[T] = field(default_factory=list)
     invalid: list[InvalidRow] = field(default_factory=list)
     files: list[Path] = field(default_factory=list)
+    skipped: list[InvalidRow] = field(default_factory=list)  # placeholder rows
 
 
 def parse_paper_ref(value: str | None) -> PaperRef | None:
@@ -132,7 +133,9 @@ def _guard(directory: Path) -> None:
 
 
 def _load[T](directory: Path, pattern: str, columns: list[str], id_column: str,
-             parse_row: Callable[[dict[str, str], list[str]], T | None]) -> LoadResult[T]:
+             parse_row: Callable[[dict[str, str], list[str]], T | None],
+             is_placeholder: Callable[[dict[str, str]], str | None] | None = None
+             ) -> LoadResult[T]:
     _guard(directory)
     result: LoadResult[T] = LoadResult()
     seen: set[str] = set()
@@ -151,6 +154,9 @@ def _load[T](directory: Path, pattern: str, columns: list[str], id_column: str,
                 if row_id in seen:
                     errors.append(f"duplicate row_id {row_id}")
                 seen.add(row_id)
+                if is_placeholder is not None and (reason := is_placeholder(row)):
+                    result.skipped.append(InvalidRow(path.name, line, row_id, [reason]))
+                    continue
                 parsed = parse_row({**row, "__file": path.name, "__line": str(line)}, errors)
                 if errors or parsed is None:
                     result.invalid.append(InvalidRow(path.name, line, row_id, errors))
@@ -227,8 +233,32 @@ def _idea(row: dict[str, str], errors: list[str]) -> IdeaRow | None:
                    int(row["__line"]))
 
 
+def _gap_placeholder(row: dict[str, str]) -> str | None:
+    """A template row: its source is not an arXiv ID or DOI, or its quote is empty."""
+    if parse_paper_ref(row.get("source_paper_id")) is None:
+        return "placeholder: source_paper_id is not an arXiv ID or DOI"
+    if not row.get("gap_quote"):
+        return "placeholder: empty gap_quote"
+    return None
+
+
 def load_gap_rows(directory: Path) -> LoadResult[GapRow]:
-    return _load(directory, "gaprows_*.csv", GAP_COLUMNS, "row_id", _gap)
+    """Every data/gold/dev/gaprows_*.csv; placeholder rows are skipped and counted."""
+    return _load(directory, "gaprows_*.csv", GAP_COLUMNS, "row_id", _gap, _gap_placeholder)
+
+
+def gold_summary(rows: list[GapRow], skipped: list[InvalidRow]) -> dict[str, int]:
+    """Counts printed with every gold-based report (Phase 4B 0.2, V12, C9)."""
+    return {"rows": len(rows), "skipped_placeholders": len(skipped),
+            "unsure": sum(r.status_guess == "UNSURE" for r in rows),
+            "confidence_1": sum(r.confidence == 1 for r in rows),
+            "ai_drafted": sum("AI_DRAFTED" in r.search_notes for r in rows),
+            "human_verified": sum(_human_verified(r.search_notes) for r in rows)}
+
+
+def _human_verified(note: str) -> bool:
+    match = re.search(r"HUMAN_VERIFIED:\s*(YES|NO)", note or "")
+    return bool(match and match.group(1) == "YES")
 
 
 @dataclass(frozen=True)
@@ -259,4 +289,6 @@ def gap_row_input(directory: Path, row_id: str) -> GapRowInput | None:
 
 
 def load_ideas(directory: Path) -> LoadResult[IdeaRow]:
-    return _load(directory, "ideas_*.csv", IDEA_COLUMNS, "idea_id", _idea)
+    """Every data/gold/dev/ideas_*.csv; rows without idea text are skipped."""
+    return _load(directory, "ideas_*.csv", IDEA_COLUMNS, "idea_id", _idea,
+                 lambda row: None if row.get("idea_text") else "placeholder: empty idea_text")

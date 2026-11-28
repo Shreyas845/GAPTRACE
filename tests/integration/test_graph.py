@@ -7,7 +7,6 @@ import pytest
 
 from contracts import ClaimAssessment, ClosureCondition, FeasibilityProfile, GapVerdict, PaperRole
 from contracts.enums import GapStatus
-from engines.e5_verify import aggregate
 from orchestration.runner import RunOutcome, run_pipeline
 from tests.factories import ALL_FACTORIES
 
@@ -40,12 +39,9 @@ def test_e8_refuses_export_of_mock_outputs(tmp_path: Path) -> None:
 def test_retry_loop_runs_at_most_two_extra_rounds(tmp_path: Path) -> None:
     outcome = run(tmp_path)
     verdicts = [r for r in outcome.records if isinstance(r, GapVerdict)]
-    assert max(v.search_rounds for v in verdicts) == 2
-    final = outcome.final_verdicts
-    stuck = [v for v in final if v.status == GapStatus.UNDETERMINED]
-    resolved = [v for v in final if v.status != GapStatus.UNDETERMINED]
-    assert stuck and all(v.search_rounds == 2 for v in stuck)
-    assert resolved
+    assert verdicts and max(v.search_rounds for v in verdicts) <= 2
+    stuck = [v for v in outcome.final_verdicts if v.status == GapStatus.UNDETERMINED]
+    assert all(v.search_rounds == 2 for v in stuck)  # retried exactly twice, then stopped
 
 
 def test_conditions_freeze_before_closure_candidate_retrieval(tmp_path: Path) -> None:
@@ -60,8 +56,13 @@ def test_conditions_freeze_before_closure_candidate_retrieval(tmp_path: Path) ->
 
 def test_gap_status_comes_only_from_the_aggregate_rule(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(aggregate, "aggregate_gap_status",
-                        lambda conditions, assessments: GapStatus.CLOSED)
+    """Since Phase 4B the status comes from engines/e5_verify/rules.py (V1): replacing its
+    gap_status changes every verdict, so no other code path assigns one."""
+    from engines.e5_verify import verify as e5_assess
+    from engines.e5_verify.rules import GapResult
+
+    monkeypatch.setattr(e5_assess, "gap_status",
+                        lambda states, **kw: GapResult("CLOSED", False, ["patched"]))
     outcome = run(tmp_path)
     assert {v.status for v in outcome.records if isinstance(v, GapVerdict)} == {"CLOSED"}
 

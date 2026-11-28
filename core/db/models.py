@@ -485,6 +485,28 @@ class ConditionSetRow(Base):
     is_mock: Mapped[bool] = mapped_column(Boolean, nullable=False)
 
 
+class VerdictDetailRow(Base):
+    """Everything a verdict rests on (Addendum 5 V7) that the frozen contracts do not hold:
+    t0, rules and thresholds hash, model IDs, prompt versions, pool and coverage record, and
+    per condition the evidence with quotes and offsets, contradicting evidence and reason
+    codes. Incomplete runs (V10) are stored here too, with no verdict. Append-only."""
+
+    __tablename__ = "verdict_details"
+    __append_only__ = True
+
+    detail_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    gap_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    as_of: Mapped[date] = mapped_column(Date, nullable=False)
+    status: Mapped[str | None] = mapped_column(String(32))
+    incomplete: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    pool_id: Mapped[str | None] = mapped_column(String(32))
+    profile: Mapped[str] = mapped_column(String(16), nullable=False)
+    details: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    is_mock: Mapped[bool] = mapped_column(Boolean, nullable=False)
+
+
 class GapPoolRow(Base):
     """A closure-candidate pool for one gap up to `as_of_max` (Addendum 4 D6). Append-only."""
 
@@ -527,5 +549,6 @@ IMMUTABLE_INTERNAL_TABLES = frozenset({DocumentTextRow.__tablename__,
                                        DocumentParseRow.__tablename__,
                                        PaperAvailableDateRow.__tablename__,
                                        ConditionSetRow.__tablename__,
+                                       VerdictDetailRow.__tablename__,
                                        GapPoolRow.__tablename__,
                                        GapPoolPaperRow.__tablename__})

@@ -4,6 +4,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
+from core.config.e5 import E5Thresholds
+
 ProfileName = Literal["fast", "full"]
 
 
@@ -34,6 +36,7 @@ class DepthProfile(BaseModel):
     pool_citers_limit: int
     pool_search_limit: int
     pool_citer_search_limit: int
+    e5: E5Thresholds = E5Thresholds()
 
 
 _EXTRA_CALL_PRIORITY = (
@@ -69,6 +72,7 @@ PROFILES: dict[str, DepthProfile] = {
         pool_citers_limit=200,
         pool_search_limit=25,
         pool_citer_search_limit=200,
+        e5=E5Thresholds(),
     ),
     "full": DepthProfile(
         name="full",
@@ -95,5 +99,6 @@ PROFILES: dict[str, DepthProfile] = {
         pool_citers_limit=1000,
         pool_search_limit=50,
         pool_citer_search_limit=200,
+        e5=E5Thresholds(min_full_text_papers=30),
     ),
 }

@@ -63,6 +63,30 @@ def test_private_calls_never_reach_google_ai_studio() -> None:
     assert public[0] == "google_ai_studio"
 
 
+@pytest.mark.parametrize("role", ["bulk", "long_public", "fallback", "second_opinion"])
+def test_private_calls_never_reach_openrouter_in_any_role(role: str) -> None:
+    """D-159: OpenRouter serves free models; idea text (private) never goes there. It stays
+    available for gap-verification calls, which are public."""
+    names = ["groq", "cerebras", "google_ai_studio", "openrouter"]
+    private = provider_order(role, "private", available=names)
+    assert "openrouter" not in private and "google_ai_studio" not in private
+    assert "openrouter" in provider_order(role, "public", available=names)
+
+
+def test_private_routing_end_to_end_skips_openrouter_even_when_named(tmp_path: Path) -> None:
+    with FakeOpenAIServer(ok) as openrouter, FakeOpenAIServer(lambda k, b: (503, {})) as groq:
+        c = client(tmp_path, [cfg("openrouter", openrouter.base_url),
+                              cfg("groq", groq.base_url)])
+        with pytest.raises(NoProviderAvailable):
+            c.structured([{"role": "user", "content": "my private idea"}], Answer,
+                         schema_version="s1", providers=["openrouter", "groq"],
+                         sensitivity="private")
+        with pytest.raises(NoProviderAvailable):
+            c.structured([{"role": "user", "content": "my private idea"}], Answer,
+                         schema_version="s1", role="fallback", sensitivity="private")
+    assert openrouter.requests == []
+
+
 def test_roles_and_second_opinion_exclusion() -> None:
     names = ["groq", "google_ai_studio", "openrouter"]
     assert provider_order("bulk", "public", available=names)[0] == "groq"

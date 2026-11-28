@@ -41,6 +41,7 @@ class RunState(TypedDict, total=False):
     gaps: list[GapObject]
     conditions: list[ClosureCondition]
     condition_sets: list[Any]
+    incomplete_gaps: dict[str, str]
     query_conditions: dict[str, str]
     closure_round: int
     assessments: list[ConditionAssessment]

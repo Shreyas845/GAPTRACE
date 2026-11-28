@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any
 
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, bindparam, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
@@ -42,6 +42,7 @@ from contracts import Chunk, ClosureCondition, Document, GapObject, PaperRecord
 from contracts.ids import chunk_id, document_id
 from core.db import repository
 from core.db.models import (
+    ChunkRow,
     DocumentParseRow,
     DocumentTextRow,
     GapPoolPaperRow,
@@ -81,6 +82,7 @@ class PoolRequest:
     source: PaperRecord
     source_available: date
     as_of: date
+    size: int | None = None  # V8: a widened pool selects more ranked candidates
 
 
 @dataclass
@@ -93,9 +95,13 @@ class PoolResult:
     reused: bool = False
 
 
-def pool_id_for(gap_id: str, as_of: date, profile: str, condition_ids: Sequence[str]) -> str:
-    key = json.dumps([gap_id, as_of.isoformat(), profile, sorted(condition_ids), POOL_VERSION,
-                      RESOLVER_VERSION])
+def pool_id_for(gap_id: str, as_of: date, profile: str, condition_ids: Sequence[str],
+                size: int | None = None) -> str:
+    parts: list[Any] = [gap_id, as_of.isoformat(), profile, sorted(condition_ids),
+                        POOL_VERSION, RESOLVER_VERSION]
+    if size is not None:
+        parts.append(size)
+    key = json.dumps(parts)
     return "GP-" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
 
 
@@ -307,7 +313,8 @@ def _paper_dict(p: GapPoolPaperRow) -> dict[str, Any]:
 def build_gap_pool(svc: BuildServices, reranker: Reranker, req: PoolRequest) -> PoolResult:
     assert_frozen_for_retrieval(req.gap.gap_id, req.conditions)  # D4, before any search
     frozen_ids = [c.condition_id for c in req.conditions]
-    pid = pool_id_for(req.gap.gap_id, req.as_of, svc.profile.name, frozen_ids)
+    pid = pool_id_for(req.gap.gap_id, req.as_of, svc.profile.name, frozen_ids, req.size)
+    cap = req.size or svc.profile.pool_size
     if (stored := _stored(svc.engine, pid)) is not None:
         return stored
     start, end = req.source_available + timedelta(days=1), req.as_of
@@ -348,7 +355,7 @@ def build_gap_pool(svc: BuildServices, reranker: Reranker, req: PoolRequest) -> 
                 best[i] = max(best[i], float(s))
         scores = {c.paper_id: best[i] for i, c in enumerate(in_window)}
     ranked = sorted(in_window, key=lambda c: (-scores[c.paper_id], c.paper_id))
-    selected = ranked[:svc.profile.pool_size]
+    selected = ranked[:cap]
 
     fetch_and_parse(svc, [_Selection(c, False, None) for c in selected], st)
     with Session(svc.engine) as session:
@@ -380,7 +387,7 @@ def build_gap_pool(svc: BuildServices, reranker: Reranker, req: PoolRequest) -> 
         "candidates_per_source": dict(sorted(per_source.items())),
         "candidates_after_dedup": len(canon), "in_window": len(in_window),
         "skipped": dict(sorted(skipped.items())), "selected": len(selected),
-        "cap": svc.profile.pool_size,
+        "cap": cap,
         "oa_share_selected": round(with_oa / len(selected), 4) if selected else None,
         "parsed_full_text": full_text, "abstract_only": abstract_only,
         "no_text": sum(1 for d, _ in documents.values() if d is None),
@@ -423,3 +430,120 @@ def pool_papers_as_of(engine: Engine, pool_id: str, as_of: date) -> list[dict[st
         raise KeyError(pool_id)
     return [p for p in stored.papers if p["selected"] and p["available_date"]
             and p["available_date"] <= as_of]
+
+
+# -- Phase 4B: passages of a pool at an as_of (E2 retrieval for E5) -------------------------
+
+DENSE_CANDIDATES = 60
+DISCOVERY_SOURCES = ("openalex_citers", "openalex_citer_search", "openalex_search",
+                     "arxiv_search", "semantic_scholar_search")
+# A skip that is configuration, not a failure: it does not make coverage inadequate (D-152).
+CONFIGURED_SKIPS = ("semantic_scholar: skipped (no API key",)
+
+
+@dataclass(frozen=True)
+class PoolPassage:
+    chunk: Chunk
+    paper: PaperRecord
+    rerank: float
+    abstract_only: bool
+    available_date: date | None
+    cites_source: bool
+
+
+@dataclass
+class PoolPassages:
+    by_condition: dict[str, list[PoolPassage]]
+    full_text_papers: int
+    papers_at_as_of: int
+    sources_used: int
+    affecting_skips: list[str]
+    excluded_source_versions: list[str]
+
+
+def pool_passages(engine: Engine, embedder: Any, reranker: Reranker, pool_id: str,
+                  as_of: date, conditions: Sequence[ClosureCondition], source: PaperRecord,
+                  k: int, *, query_instruction: str = "") -> PoolPassages:
+    """The top `k` passages per condition among the pool's selected papers available at
+    `as_of`: dense candidates from the stored embeddings, then the cross-encoder. Passages of
+    the source paper and of its versions (same normalised title) are excluded (V2)."""
+    stored = _stored(engine, pool_id)
+    if stored is None:
+        raise KeyError(pool_id)
+    papers = pool_papers_as_of(engine, pool_id, as_of)
+    with Session(engine) as session:
+        records = {r.paper_id: r for r in repository.load_in(
+            session, PaperRecord, "paper_id", [p["paper_id"] for p in papers])}
+    key = normalize_title(source.title)
+    excluded = [pid for pid, r in records.items()
+                if pid == source.paper_id or normalize_title(r.title) == key]
+    usable = [p for p in papers if p["paper_id"] not in excluded and p["document_id"]]
+    doc_ids = [p["document_id"] for p in usable]
+    meta = {p["document_id"]: p for p in usable}
+    with Session(engine) as session:
+        chunk_ids = list(session.scalars(select(ChunkRow.chunk_id).where(
+            ChunkRow.document_id.in_(doc_ids or ["none"]),
+            ChunkRow.chunker_version == CHUNKER_VERSION,
+            ChunkRow.embedding.is_not(None))))
+        chunks = {c.chunk_id: c for c in repository.load_in(session, Chunk, "chunk_id",
+                                                             chunk_ids)}
+    by_condition: dict[str, list[PoolPassage]] = {}
+    for cond in conditions:
+        if not chunks:
+            by_condition[cond.condition_id] = []
+            continue
+        vec = embedder.embed([query_instruction + cond.text])[0]
+        stmt = text(
+            "SELECT chunk_id FROM chunks WHERE chunk_id IN :ids "
+            "ORDER BY embedding <=> CAST(:q AS vector) LIMIT :n"
+        ).bindparams(bindparam("ids", expanding=True))
+        with engine.connect() as conn:
+            dense = [r[0] for r in conn.execute(stmt, {
+                "q": "[" + ",".join(f"{x:.7f}" for x in vec) + "]", "ids": sorted(chunks),
+                "n": DENSE_CANDIDATES}).all()]
+        scores = reranker.score(cond.text, [chunks[c].text for c in dense]) if dense else []
+        ranked = sorted(zip(dense, scores, strict=True), key=lambda x: (-x[1], x[0]))[:k]
+        out = []
+        for cid, score in ranked:
+            chunk = chunks[cid]
+            info = meta[chunk.document_id]
+            out.append(PoolPassage(
+                chunk=chunk, paper=records[chunk.paper_id], rerank=float(score),
+                abstract_only=bool(info["abstract_only"]),
+                available_date=info["available_date"],
+                cites_source=bool({"openalex_citers", "openalex_citer_search"}
+                                  & set(info["sources"]))))
+        by_condition[cond.condition_id] = out
+    coverage = stored.coverage
+    sources_used = sum(1 for s in DISCOVERY_SOURCES
+                       if (coverage.get("candidates_per_source") or {}).get(s))
+    skips = [s for s in coverage.get("source_skips", [])
+             if not s.startswith(CONFIGURED_SKIPS)]
+    skips += [f"provider failure {e.get('provider')} {e.get('status')}"
+              for e in coverage.get("errors", [])]
+    skips += [f"provider disabled {p}" for p in coverage.get("providers_disabled_after_429", [])]
+    return PoolPassages(
+        by_condition=by_condition,
+        full_text_papers=sum(1 for p in usable if p["abstract_only"] is False),
+        papers_at_as_of=len(usable), sources_used=sources_used, affecting_skips=skips,
+        excluded_source_versions=excluded)
+
+
+def pool_top_passages(engine: Engine, embedder: Any, reranker: Reranker, pool_id: str,
+                      as_of: date, query: str, source: PaperRecord, k: int, *,
+                      exclude_source_versions: bool, query_instruction: str = ""
+                      ) -> list[PoolPassage]:
+    """The top `k` pool passages at `as_of` for one free-text query (baselines B1/B2).
+    B1 keeps passages of the source paper's versions (`exclude_source_versions=False`)."""
+    pseudo = ClosureCondition(
+        condition_id="K-query", gap_id="G-query", text=query, required=True,
+        review_state="FROZEN", frozen_at=utc_now(), version=1, run_id="R-query",
+        created_at=utc_now(), producer="e2_corpus@pool", is_mock=False)
+    if exclude_source_versions:
+        found = pool_passages(engine, embedder, reranker, pool_id, as_of, [pseudo], source, k,
+                              query_instruction=query_instruction)
+        return found.by_condition["K-query"]
+    nobody = source.model_copy(update={"paper_id": "P-none", "title": "\u0000"})
+    found = pool_passages(engine, embedder, reranker, pool_id, as_of, [pseudo], nobody, k,
+                          query_instruction=query_instruction)
+    return found.by_condition["K-query"]

@@ -28,8 +28,8 @@ from core.db.models import ChunkRow, DocumentRow, GapPoolPaperRow
 from core.llm import LLMCache, LLMClient, MockLLM, QuotaScheduler
 from engines.common import ConditionsNotFrozen, EngineContext
 from engines.e2_corpus.build import BuildRequest, BuildServices, build_corpus
+from engines.e2_corpus.paper_text import DbPaperText
 from engines.e2_corpus.pool import PoolRequest, build_gap_pool, pool_papers_as_of
-from engines.e2_corpus.retrieval import SnapshotRetriever
 from eval.gold_loaders import GAP_COLUMNS, IDEA_COLUMNS, gap_row_input
 from eval.pool_eval import pool_targets, score_pools
 from orchestration.deps import MOCK_RESPONDERS
@@ -126,10 +126,9 @@ def test_gap_row_to_frozen_conditions_to_pool_without_reading_gold(
     assert row is not None
     found = find_source(world.engine, row.source_paper)
     assert found is not None and found[1].paper_id == W1
-    retriever = SnapshotRetriever(world.engine, found[0], MockEmbedder(dim=768),
-                                  MockReranker())
-    prepared = prepare_gap(ctx(world), world.engine, retriever, row, found[1],
-                           arxiv=world.svc.arxiv, today=TODAY)
+    prepared = prepare_gap(ctx(world), world.engine, DbPaperText(world.engine), row, found[1],
+                           arxiv=world.svc.arxiv, today=TODAY, label=found[0])
+    assert "full length" in prepared.source_text
     assert prepared.quote_gap.evidence is not None  # the quote is in the canonical text
     assert prepared.gap.eligible and prepared.t0 == date(2020, 5, 4)
 
@@ -203,3 +202,42 @@ def test_eval_code_finds_the_closing_paper_in_the_pool(world: World) -> None:
     assert pool_id is not None
     (scored,) = score_pools(world.engine, world.gold, {"TG1": pool_id})
     assert scored["in_candidates"] and scored["selected"] and scored["rank"] >= 1
+
+
+def test_verify_gap_stores_append_only_verdicts_with_details(world: World) -> None:
+    """A2/V7 offline: E5 on the pool, a verdict per as_of, details with quotes and offsets."""
+    from adapters.mocks import MockNLI
+    from core.db.models import VerdictDetailRow
+    from orchestration.verification import format_verdict, load_details, verify_prepared
+
+    row = gap_row_input(world.gold, "TG1")
+    assert row is not None
+    found = find_source(world.engine, row.source_paper)
+    assert found is not None
+    prepared = prepare_gap(ctx(world), world.engine, DbPaperText(world.engine), row, found[1],
+                           arxiv=world.svc.arxiv, today=TODAY, label=found[0])
+    if not stored_frozen_conditions(world.engine, prepared.gap.gap_id):
+        freeze_conditions(ctx(world), world.engine, prepared, mock_llm())
+    after = verify_prepared(world.svc, MockReranker(), MockNLI(), mock_llm(), prepared,
+                            POOL_AS_OF, run_id="R-01TESTVERIFY00000000000000", is_mock=True)
+    before = verify_prepared(world.svc, MockReranker(), MockNLI(), mock_llm(), prepared,
+                             date(2021, 6, 30), run_id="R-01TESTVERIFY00000000000001",
+                             is_mock=True)
+    for outcome in (after, before):
+        assert outcome.incomplete is None and outcome.status in {
+            "OPEN", "PARTIALLY_ADDRESSED", "CLOSED", "UNDETERMINED"}
+        assert outcome.details["rules_version"] == "e5-rules-2"
+        assert outcome.details["thresholds_hash"] and outcome.details["pool_id"]
+    # one pool per gap at the latest as_of (D6); a coverage-blocked run widens it (V8)
+    if before.details["search_rounds"] == 0:
+        assert after.pool_id == before.pool_id
+    else:
+        assert before.details["pool_coverage"]["cap"] > 30
+        assert before.details["search_rounds"] <= 2
+    stored = load_details(world.engine, prepared.gap.gap_id)
+    assert {d["as_of"] for d in stored} >= {"2024-12-31", "2021-06-30"}
+    text = format_verdict(after.details)
+    assert "Verdict for TG1" in text and "pool GP-" in text
+    with Session(world.engine) as session:
+        assert session.scalar(select(VerdictDetailRow.detail_id).where(
+            VerdictDetailRow.detail_id == after.detail_id)) is not None

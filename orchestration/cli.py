@@ -37,6 +37,7 @@ from core.llm import (
     NoProviderAvailable,
     load_prompt,
 )
+from core.llm.pinning import PinnedModelMissing
 from core.logging import configure_logging
 from engines.common import EngineContext
 from engines.e2_corpus.build import (
@@ -58,7 +59,7 @@ from eval.retrieval_eval import (
     recall_summary,
     resolve_paper,
 )
-from orchestration.runner import run_pipeline
+from orchestration.runner import llm_call_counts, run_pipeline
 from orchestration.services import (
     http_totals,
     make_embedder,
@@ -69,8 +70,20 @@ from orchestration.services import (
     usage_ledger,
 )
 
-app = typer.Typer(no_args_is_help=True, add_completion=False,
-                  help="GapTrace: gap verification and idea assessment.")
+
+class _GapTraceApp(typer.Typer):
+    """Prints a retired model pin (D-158) as one clear error line instead of a traceback."""
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return super().__call__(*args, **kwargs)
+        except PinnedModelMissing as exc:
+            typer.echo(f"ERROR: {exc}", err=True)
+            raise SystemExit(2) from None
+
+
+app = _GapTraceApp(no_args_is_help=True, add_completion=False,
+                   help="GapTrace: gap verification and idea assessment.")
 
 
 class Profile(StrEnum):
@@ -111,13 +124,23 @@ def run(
     snapshot: Annotated[str | None, typer.Option(
         help="Retrieve from this corpus snapshot instead of the fixture mock.")] = None,
     llm: Annotated[LLMMode, typer.Option(
-        help="real: E1 and E4 call the providers in .env (needs --snapshot).")] = LLMMode.mock,
+        help="real: E1, E4 and E5 call the providers in .env (needs --snapshot).")]
+        = LLMMode.mock,
     max_calls: Annotated[int | None, typer.Option(
         help="LLM call budget for this run (default: the profile's max_llm_calls).")] = None,
 ) -> None:
-    """Run the workflow and write a run folder named by run ID. E5-E8 are still stubs, so
+    """Run the workflow and write a run folder named by run ID. E6-E8 are still stubs, so
     their records are flagged is_mock and report export is refused."""
     text = _idea_text(idea_file, idea_id)
+    if llm is LLMMode.real:
+        from orchestration.verification import expected_e5_calls
+
+        depth = PROFILES[profile.value]
+        per_gap = expected_e5_calls(3, depth.passages_per_condition, depth)
+        typer.echo(f"Expected LLM calls (upper bounds, V10): E5 up to {depth.e5_max_gaps} gaps x "
+                   f"{per_gap}; E1/E4 bounded by the budget; budget --max-calls "
+                   f"{max_calls or depth.max_llm_calls} (the run stops at the budget and "
+                   "unfinished gaps are reported as incomplete)")
     try:
         outcome = run_pipeline(idea_text=text, as_of=as_of.date(), profile=profile.value,
                                runs_dir=runs_dir, store_db=db, snapshot_id=snapshot,
@@ -191,7 +214,7 @@ def smoke_llm() -> None:
     cache hit. Prints provider, model, ok or failed, latency and tokens; never keys."""
     settings = get_settings()
     configure_logging(console=False, secrets=settings.all_secrets())
-    llm = make_llm(settings, max_calls=20, command="smoke-llm")
+    llm = make_llm(settings, max_calls=20, command="smoke-llm", check_models=False)
     prompt = load_prompt("smoke", "v1")
     messages = [{"role": "user", "content": prompt.render(
         task="Add 2 and 3 and return the result in the field sum.")}]
@@ -826,32 +849,35 @@ def _phase4_llm(settings: Any, llm: LLMMode, max_calls: int | None, profile: Pro
 def _prepare_rows(row_ids: list[str], snapshot: str | None, profile: Profile, run_id: str,
                   is_mock: bool) -> tuple[list[Any], dict[str, str]]:
     """Gaps for dev rows from their quote (source paper, quote and year only: D1)."""
-    from adapters.mocks import MockEmbedder, MockReranker
+    from engines.e2_corpus.paper_text import DbPaperText, ingest_paper
     from eval.gold_loaders import gap_row_input
     from orchestration.gap_rows import find_source, prepare_gap
 
     settings = get_settings()
     engine = _engine()
     http = make_http(settings)
+    texts = DbPaperText(engine)
     prepared, errors = [], {}
-    retrievers: dict[str, SnapshotRetriever] = {}
     for row_id in row_ids:
         row = gap_row_input(settings.gold_dev_dir, row_id)
         if row is None:
             errors[row_id] = "no such dev row"
             continue
         found = find_source(engine, row.source_paper, snapshot)
-        if found is None:
-            errors[row_id] = f"source paper {row.source_paper} is in no snapshot"
+        if found is None or not texts.paper_chunks(found[1].paper_id):
+            typer.echo(f"{row_id}: source paper {row.source_paper} has no stored text; "
+                       "ingesting it (OpenAlex, OA PDF)")
+            svc = _build_services(profile, "ingest")
+            if ingest_paper(svc, row.source_paper.kind, row.source_paper.value) is not None:
+                found = find_source(engine, row.source_paper, snapshot)
+        if found is None or not texts.paper_chunks(found[1].paper_id):
+            errors[row_id] = f"source paper {row.source_paper} could not be stored or parsed"
             continue
         sid, source = found
-        if sid not in retrievers:
-            retrievers[sid] = SnapshotRetriever(engine, sid, MockEmbedder(
-                dim=settings.embedding_dim), MockReranker())
         ctx = EngineContext(run_id=run_id, as_of=date.today(), is_mock=is_mock,
                             profile=PROFILES[profile.value], corpus_snapshot_id=sid)
-        prepared.append(prepare_gap(ctx, engine, retrievers[sid], row, source,
-                                    arxiv=ArxivClient(http), today=date.today()))
+        prepared.append(prepare_gap(ctx, engine, texts, row, source, arxiv=ArxivClient(http),
+                                    today=date.today(), label=sid))
     return prepared, errors
 
 
@@ -871,7 +897,11 @@ def conditions_command(
     closure conditions, store them, and write runs/<run_id>/conditions_review.md. No gap
     status is assigned."""
     from eval.gold_loaders import gap_row_ids
-    from orchestration.gap_rows import freeze_conditions, write_review
+    from orchestration.gap_rows import (
+        freeze_conditions,
+        stored_frozen_conditions,
+        write_review,
+    )
     from orchestration.runner import llm_call_counts, llm_model_ids, prompt_versions
 
     settings = get_settings()
@@ -888,6 +918,9 @@ def conditions_command(
                                      is_mock=llm is LLMMode.mock)
     engine = _engine()
     for p in prepared:
+        if not p.gap.eligible:  # V5: an ineligible gap is not assessed; no new conditions
+            p.previous_frozen = p.stored_frozen = stored_frozen_conditions(engine, p.gap.gap_id)
+            continue
         ctx = EngineContext(run_id=run_id, as_of=date.today(), is_mock=llm is LLMMode.mock,
                             profile=PROFILES[profile.value], corpus_snapshot_id=p.snapshot_id)
         freeze_conditions(ctx, engine, p, client)
@@ -899,8 +932,12 @@ def conditions_command(
                    f"{'yes' if p.quote_gap.evidence else 'no'}; eligible {p.gap.eligible})")
         typer.echo(f"  outcome {cs.outcome if cs else '-'}; attempts {cs.attempts if cs else 0};"
                    f" generator {cs.generator if cs else '-'}; critic {cs.critic if cs else '-'}")
-        for c in p.stored_frozen:
-            typer.echo(f"  FROZEN {c.condition_id} v{c.version} at {c.frozen_at}:")
+        if not p.gap.eligible:
+            typer.echo(f"  not regenerated: gap ineligible ({p.gap.eligibility_reason})")
+        for c in p.previous_frozen:
+            typer.echo(f"  OLD v{c.version} {c.condition_id}: {c.text}")
+        for c in (p.stored_frozen if cs else []):
+            typer.echo(f"  NEW FROZEN v{c.version} {c.condition_id} at {c.frozen_at}:")
             typer.echo(f"    {c.text}")
         for r in (cs.reviews if cs else []):
             if r.state == "REJECTED":
@@ -1065,6 +1102,286 @@ def eval_pool(
     typer.echo(f"Rows with no closing paper: {len(targets.no_closing_paper)} "
                f"{targets.no_closing_paper}; HUMAN_VERIFIED: YES {targets.human_verified} of "
                f"{targets.rows} rows (provisional).")
+
+
+def _e5_tools(settings: Any, llm: LLMMode) -> tuple[Any, Any]:
+    from adapters.mocks import MockNLI
+    from adapters.nli import CrossEncoderNLI
+
+    nli = MockNLI() if llm is LLMMode.mock else CrossEncoderNLI(settings.nli_model)
+    return nli, make_reranker(settings)
+
+
+@app.command("verify-gap")
+def verify_gap_command(
+    gap_row: Annotated[str, typer.Option(help="Dev gap row ID.")],
+    as_of: Annotated[datetime, typer.Option(formats=["%Y-%m-%d"])],
+    profile: Annotated[Profile, typer.Option()] = Profile.fast,
+    llm: Annotated[LLMMode, typer.Option()] = LLMMode.real,
+    max_calls: Annotated[int, typer.Option(help="LLM call budget (V10).")] = 600,
+    snapshot: Annotated[str | None, typer.Option()] = None,
+) -> None:
+    """E5 for one dev gap at one as_of (V7): verdicts are appended, never overwritten."""
+    from orchestration.verification import expected_e5_calls, format_verdict, verify_prepared
+
+    settings = get_settings()
+    configure_logging(console=False, secrets=settings.all_secrets())
+    run_id = new_run_id()
+    items, errors = _prepare_rows([gap_row], snapshot, profile, run_id,
+                                  is_mock=llm is LLMMode.mock)
+    if not items:
+        typer.echo(f"{gap_row}: {errors.get(gap_row)}")
+        raise typer.Exit(1)
+    depth = PROFILES[profile.value]
+    typer.echo(f"Expected calls (upper bounds): "
+               f"{expected_e5_calls(3, depth.passages_per_condition, depth)}; a missing pool "
+               "is built first (see build-gap-pool for its HTTP bounds)")
+    client = _phase4_llm(settings, llm, max_calls, profile, "verify-gap")
+    nli, reranker = _e5_tools(settings, llm)
+    svc = _build_services(profile, "verify-gap")
+    svc.run_id = run_id
+    outcome = verify_prepared(svc, reranker, nli, client, items[0], as_of.date(), run_id=run_id,
+                              query_instruction=settings.embedder_query_instruction,
+                              is_mock=llm is LLMMode.mock)
+    typer.echo(format_verdict(outcome.details))
+    typer.echo(f"LLM calls: {llm_call_counts(client.usage.records)}")
+    typer.echo(f"HTTP calls per host: {http_totals()}")
+
+
+@app.command("show-verdict")
+def show_verdict(
+    gap_row: Annotated[str, typer.Option(help="Dev gap row ID.")],
+    as_of: Annotated[datetime | None, typer.Option(formats=["%Y-%m-%d"])] = None,
+) -> None:
+    """Print stored verdicts of a dev gap (all as_of values unless one is given)."""
+    from orchestration.verification import format_verdict, load_details
+
+    items, errors = _prepare_rows([gap_row], None, Profile.fast, new_run_id(), False)
+    if not items:
+        typer.echo(f"{gap_row}: {errors.get(gap_row)}")
+        raise typer.Exit(1)
+    found = load_details(_engine(), items[0].gap.gap_id, as_of.date() if as_of else None)
+    if not found:
+        typer.echo(f"{gap_row}: no stored verdict")
+    for details in found:
+        typer.echo(format_verdict(details))
+        typer.echo("")
+
+
+@app.command("eval-e5")
+def eval_e5(
+    profile: Annotated[Profile, typer.Option()] = Profile.fast,
+    llm: Annotated[LLMMode, typer.Option()] = LLMMode.real,
+    max_calls: Annotated[int, typer.Option(help="LLM call budget (V10).")] = 600,
+    baselines: Annotated[bool, typer.Option("--baselines/--no-baselines")] = True,
+    row: Annotated[list[str] | None, typer.Option(help="Only these rows (repeatable).")]
+        = None,
+) -> None:
+    """Part B: E5 before/after per dev row, metrics, baselines B1-B3 and ablations. Gold is
+    read only in eval/. Stored complete verdicts with the same rules, thresholds, profile
+    and condition set are reused, so the run resumes across days."""
+    from engines.e2_corpus.paper_text import DbPaperText
+    from engines.e2_corpus.pool import pool_top_passages
+    from engines.e5_verify.rules import RULES_VERSION, b1_status, thresholds_hash
+    from eval.e5_eval import (
+        B1_HYPOTHESIS,
+        B2Answer,
+        RunRecord,
+        ablation_status,
+        closing_paper_ids,
+        e5_extra_metrics,
+        e5_targets,
+        false_partial_runs,
+        metrics,
+        score_run,
+        undetermined_reasons,
+    )
+    from orchestration.gap_rows import latest_condition_set
+    from orchestration.verification import expected_e5_calls, load_details, verify_prepared
+
+    settings = get_settings()
+    configure_logging(console=False, secrets=settings.all_secrets())
+    depth = PROFILES[profile.value]
+    t = depth.e5
+    targets, summary = e5_targets(settings.gold_dev_dir, date.today())
+    if row:
+        targets = [x for x in targets if x.row_id in row]
+    typer.echo(f"Gold: {summary}")
+    bounds = expected_e5_calls(3, depth.passages_per_condition, depth)
+    typer.echo(f"Targets: {len(targets)} runs; expected LLM calls (upper bounds): "
+               f"{len(targets)} x {bounds} + {len(targets)} B2 calls; budget --max-calls "
+               f"{max_calls}; pools are built where missing (HTTP bounds as build-gap-pool)")
+    run_id = new_run_id()
+    client = _phase4_llm(settings, llm, max_calls, profile, "eval-e5")
+    nli, reranker = _e5_tools(settings, llm)
+    svc = _build_services(profile, "eval-e5")
+    svc.run_id = run_id
+    engine = _engine()
+    texts = DbPaperText(engine)
+    prepared_rows, errors = _prepare_rows(sorted({x.row_id for x in targets}), None, profile,
+                                          run_id, is_mock=llm is LLMMode.mock)
+    prepared = {p.row_id: p for p in prepared_rows}
+
+    def text_of(chunk_id: str, paper_id: str) -> str | None:
+        with Session(engine) as session:
+            doc = session.scalar(select(ChunkRow.document_id).where(
+                ChunkRow.chunk_id == chunk_id))
+        return texts.canonical_text(doc) if doc else None
+
+    runs: list[RunRecord] = []
+    for target in targets:
+        p = prepared.get(target.row_id)
+        rec = RunRecord(target)
+        if p is None:
+            rec.incomplete = f"not prepared: {errors.get(target.row_id)}"
+            runs.append(rec)
+            continue
+        cs = latest_condition_set(engine, p.gap.gap_id)
+        reuse = [d for d in load_details(engine, p.gap.gap_id, target.as_of)
+                 if not d.get("incomplete") and d.get("rules_version") == RULES_VERSION
+                 and d.get("thresholds_hash") == thresholds_hash(t)
+                 and d.get("profile") == profile.value
+                 and d.get("condition_set") == (cs.set_id if cs else None)]
+        if reuse:
+            details = reuse[-1]
+        else:
+            details = verify_prepared(svc, reranker, nli, client, p, target.as_of,
+                                      run_id=run_id,
+                                      query_instruction=settings.embedder_query_instruction,
+                                      is_mock=llm is LLMMode.mock).details
+        rec.details = details
+        rec.status = details.get("status")
+        rec.incomplete = details.get("incomplete")
+        rec.invalid_at_source = bool(details.get("invalid_at_source"))
+        rec.condition_states = [c["state"] for c in details.get("conditions", [])]
+        rec.reason_codes = list(details.get("gap_reason_codes", []))
+        ids = closing_paper_ids(engine, target.closing) if target.closing else set()
+        score_run(rec, ids, text_of)
+        pool_id = details.get("pool_id")
+        if baselines and pool_id and not rec.incomplete and not rec.invalid_at_source:
+            hypothesis = B1_HYPOTHESIS.format(quote=p.gap.statement)
+            top = pool_top_passages(engine, svc.embedder, reranker, pool_id, target.as_of,
+                                    hypothesis, p.source, 10, exclude_source_versions=False,
+                                    query_instruction=settings.embedder_query_instruction)
+            scores = nli.predict([(x.chunk.text, hypothesis) for x in top])
+            rec.b1 = b1_status([(s.entailment, False) for s in scores], t)
+            prompt = load_prompt("b2_status", "v1")
+            content = prompt.render(gap_quote=p.gap.statement, passages_json=json.dumps(
+                [{"id": f"p{i + 1}", "paper": x.paper.title, "text": x.chunk.text}
+                 for i, x in enumerate(top)], ensure_ascii=False, indent=1))
+            try:
+                answer = client.structured(
+                    [{"role": "user", "content": content}], B2Answer,
+                    schema_version="b2-status-v1", temperature=0.0,
+                    role="long_public" if len(content) > 20_000 else "bulk",
+                    sensitivity="public", prompt=prompt)
+                rec.b2 = (answer.value.status, answer.value.reason)
+            except (CallBudgetExhausted, NoProviderAvailable, LLMValidationError) as exc:
+                rec.b2 = None
+                typer.echo(f"  B2 failed for {target.row_id} {target.kind}: "
+                           f"{type(exc).__name__}")
+        runs.append(rec)
+        typer.echo(f"{target.row_id} {target.kind} {target.as_of}: E5 "
+                   f"{rec.status or 'INCOMPLETE'}; B1 {rec.b1[0] if rec.b1 else '-'}; "
+                   f"B2 {rec.b2[0] if rec.b2 else '-'}")
+
+    typer.echo("")
+    typer.echo(f"{'row':7} {'run':6} {'as of':10} {'gold':19} {'E5':19} {'B1':19} {'B2':19} "
+               f"conditions / cited / reasons")
+    for r in runs:
+        typer.echo(f"{r.target.row_id:7} {r.target.kind:6} {r.target.as_of!s:10} "
+                   f"{r.target.gold:19} {(r.status or 'INCOMPLETE'):19} "
+                   f"{(r.b1[0] if r.b1 else '-'):19} {(r.b2[0] if r.b2 else '-'):19} "
+                   f"{r.condition_states} {r.cited_papers} {r.reason_codes}"
+                   + (" [AI_DRAFTED]" if r.target.ai_drafted else "")
+                   + (" [confidence 1]" if r.target.confidence == 1 else "")
+                   + (f" [{r.group}]" if r.group.startswith("excluded") else ""))
+    headline = [r for r in runs if r.group == "headline"]
+    conf1 = [r for r in runs if r.group == "confidence_1"]
+    excluded: dict[str, int] = {}
+    for r in runs:
+        if r.group.startswith("excluded"):
+            excluded[r.group] = excluded.get(r.group, 0) + 1
+    hv = summary["human_verified"]
+    typer.echo("")
+    typer.echo(f"HEADLINE (HUMAN_VERIFIED rows: {hv} of {summary['rows']}; "
+               f"AI_DRAFTED rows: {summary['ai_drafted']}; provisional)")
+    methods = {"E5": lambda r: r.status,
+               "B1": lambda r: r.b1[0] if r.b1 else None,
+               "B2": lambda r: r.b2[0] if r.b2 else None}
+    table = {name: metrics(headline, fn) for name, fn in methods.items()}
+    keys = ["runs", "false_closure_rate", "false_partial", "closed_recall", "coverage",
+            "accuracy_on_decided"]
+    typer.echo(f"{'metric':22} " + " ".join(f"{m:28}" for m in methods))
+    for k in keys:
+        typer.echo(f"{k:22} " + " ".join(f"{table[m][k][:28]:28}" for m in methods))
+    typer.echo("false closure = CLOSED where gold is not CLOSED or on a before run "
+               "(PARTIALLY_ADDRESSED does not count); false PARTIAL = PARTIALLY_ADDRESSED where "
+               "gold is OPEN, over gold-OPEN runs (D-160)")
+    for name, fn in methods.items():
+        typer.echo(f"  false PARTIAL runs, {name}: {false_partial_runs(headline, fn) or 'none'}")
+    extra = e5_extra_metrics(headline)
+    typer.echo(f"E5 / B3 closing-paper recall@20 (papers of the assessed passages): "
+               f"{extra['closing_paper_recall@20']}; evidence attribution: "
+               f"{extra['evidence_attribution']}; quote verification: "
+               f"{extra['quote_verification']}")
+    typer.echo("UNDETERMINED reason codes (E5 headline runs; per UNDETERMINED condition):")
+    typer.echo(f"  {'reason code':38} {'conditions':>10}  runs")
+    for code, n, labels in undetermined_reasons(headline):
+        typer.echo(f"  {code:38} {n:>10}  {', '.join(labels)}")
+    typer.echo(f"Confidence-1 runs (separate, V12): {len(conf1)}: "
+               f"{metrics(conf1, methods['E5'])}")
+    typer.echo(f"Excluded runs: {excluded or 'none'}; UNSURE rows not run: "
+               f"{summary['unsure_rows']}")
+    typer.echo("")
+    typer.echo("ABLATIONS (recomputed from stored features, headline runs)")
+    variants: list[tuple[str, dict[str, bool]]] = [
+        ("E5", {}), ("without NLI", {"use_nli": False}),
+        ("without self-description exclusion", {"exclude_self": False}),
+        ("without second opinion", {"use_second_opinion": False})]
+    for name, flags in variants:
+        statuses: dict[int, str | None] = {
+            id(r): ablation_status(r.details, t, **flags) for r in headline}
+
+        def lookup(r: RunRecord, st: dict[int, str | None] = statuses) -> str | None:
+            return st[id(r)]
+
+        m = metrics(headline, lookup)
+        changed = sum(statuses[id(r)] != r.status for r in headline)
+        typer.echo(f"  {name:38} false closure {m['false_closure_rate']:14} coverage "
+                   f"{m['coverage']:14} accuracy {m['accuracy_on_decided']:14} "
+                   f"changed runs {changed}")
+    typer.echo("")
+    typer.echo(f"LLM calls: {llm_call_counts(client.usage.records)}")
+    typer.echo(f"HTTP calls per host: {http_totals()}")
+    out = _eval_dir(run_id) / "e5.json"
+    out.write_text(json.dumps({"run_id": run_id, "gold": summary, "runs": [
+        {"row_id": r.target.row_id, "kind": r.target.kind, "as_of": r.target.as_of,
+         "gold": r.target.gold, "e5": r.status, "incomplete": r.incomplete,
+         "group": r.group, "conditions": r.condition_states, "cited": r.cited_papers,
+         "reasons": r.reason_codes, "b1": r.b1, "b2": r.b2, "recall20": r.recall20,
+         "attribution": r.attribution, "quotes": r.quotes,
+         "detail_pool": r.details.get("pool_id")} for r in runs],
+        "headline": table, "extra": extra}, indent=2, default=str), encoding="utf-8")
+    typer.echo(f"Wrote {out}")
+
+
+@app.command("gold-check")
+def gold_check() -> None:
+    """Counts of the dev gold set (read only; never data/gold/test): rows, skipped
+    placeholders, invalid rows, UNSURE, confidence 1, AI_DRAFTED and HUMAN_VERIFIED."""
+    from eval.gold_loaders import gold_summary
+
+    settings = get_settings()
+    gaps = load_gap_rows(settings.gold_dev_dir)
+    ideas = load_ideas(settings.gold_dev_dir)
+    typer.echo(f"Files: {[f.name for f in gaps.files + ideas.files]}")
+    typer.echo(f"Gap rows: {gold_summary(gaps.valid, gaps.skipped)}; invalid "
+               f"{len(gaps.invalid)}")
+    for row in gaps.skipped + gaps.invalid:
+        typer.echo(f"  {row.file}:{row.line} {row.row_id}: {'; '.join(row.errors)}")
+    typer.echo(f"Ideas: {len(ideas.valid)} valid, {len(ideas.skipped)} skipped, "
+               f"{len(ideas.invalid)} invalid")
 
 
 @app.command("gpu-check")
