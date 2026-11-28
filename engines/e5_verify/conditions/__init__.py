@@ -134,7 +134,7 @@ def is_duplicate(text: str, sibling: str) -> bool:
     return bool(mine) and mine <= content_tokens(sibling)
 
 
-_NUMBER = re.compile(r"(?<![A-Za-z0-9.])\d+(?:\.\d+)?(?:[A-Za-z%]+|-bits?)?")
+_NUMBER = re.compile(r"(?<![A-Za-z0-9.])\d+(?:\.\d+)?(?:[A-Za-z%]+|-bits?\b)?")
 _NAME = re.compile(r"(?<![A-Za-z0-9])[A-Z][A-Za-z0-9]*(?:[A-Z][A-Za-z0-9]*|\d[A-Za-z0-9]*)"
                    r"(?:-[A-Za-z0-9]+)*")
 

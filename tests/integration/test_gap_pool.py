@@ -226,7 +226,7 @@ def test_verify_gap_stores_append_only_verdicts_with_details(world: World) -> No
     for outcome in (after, before):
         assert outcome.incomplete is None and outcome.status in {
             "OPEN", "PARTIALLY_ADDRESSED", "CLOSED", "UNDETERMINED"}
-        assert outcome.details["rules_version"] == "e5-rules-2"
+        assert outcome.details["rules_version"] == "e5-rules-3"
         assert outcome.details["thresholds_hash"] and outcome.details["pool_id"]
     # one pool per gap at the latest as_of (D6); a coverage-blocked run widens it (V8)
     if before.details["search_rounds"] == 0:

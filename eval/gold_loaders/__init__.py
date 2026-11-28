@@ -292,3 +292,12 @@ def load_ideas(directory: Path) -> LoadResult[IdeaRow]:
     """Every data/gold/dev/ideas_*.csv; rows without idea text are skipped."""
     return _load(directory, "ideas_*.csv", IDEA_COLUMNS, "idea_id", _idea,
                  lambda row: None if row.get("idea_text") else "placeholder: empty idea_text")
+
+
+def evaluation_basis(directory: Path) -> dict[str, int]:
+    """The counts every report shows (Addendum 6 B3): dev gap rows with their
+    HUMAN_VERIFIED, AI_DRAFTED and confidence-1 counts, and the number of dev ideas. Counts
+    only; no gold answer leaves this function (D1)."""
+    gaps = load_gap_rows(directory)
+    counts = gold_summary(gaps.valid, gaps.skipped)
+    return {**counts, "ideas": len(load_ideas(directory).valid)}

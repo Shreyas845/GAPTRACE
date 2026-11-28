@@ -1,0 +1,47 @@
+"""E6 eval scoring (Addendum 6 C2): references, filling from a run, and n/N metrics."""
+
+from typing import Any
+
+from contracts import PaperRecord
+from eval.e6_eval import E6IdeaResult, e6_metrics, fill_from_run, paper_refs
+from tests.factories import make_paper_record
+
+
+def make_paper(**kw: str) -> PaperRecord:
+    return make_paper_record().model_copy(update=kw)
+
+
+def test_paper_refs_strip_the_arxiv_version_and_lowercase() -> None:
+    p = make_paper(arxiv_id="2305.14314v2", doi="10.48550/arXiv.2305.14314")
+    assert paper_refs(p) == {"arxiv:2305.14314", "doi:10.48550/arxiv.2305.14314"}
+
+
+def test_fill_from_run_reads_only_e6_details_and_names_papers() -> None:
+    p = make_paper(arxiv_id="2305.14314")
+    res = E6IdeaResult("TH-I04", "ANTICIPATED", known_paper="arxiv:2305.14314")
+    details: list[dict[str, Any]] = [
+        {"engine": "e7_feasibility", "claim_id": "c0", "label": "x"},
+        {"engine": "e6_align", "claim_id": "c1", "label": "ANTICIPATED",
+         "anticipating_paper_ids": [p.paper_id, "P-unknown"],
+         "alignment": {"label": "NONE_FOUND", "gap_ids": []}},
+    ]
+    fill_from_run(res, "R-1", [p], details)
+    assert res.labels == [("c1", "ANTICIPATED")] and res.anticipation_hit
+    assert res.known_in_candidates is False  # no COMPETITOR role in the records
+
+
+def test_metrics_count_completed_ideas_and_failures_apart() -> None:
+    hit = E6IdeaResult("A", "ANTICIPATED", known_paper="arxiv:1", named=["arxiv:1"],
+                       labels=[("c", "ANTICIPATED")], known_in_snapshot=True)
+    miss = E6IdeaResult("B", "ANTICIPATED", known_paper="arxiv:2",
+                        labels=[("c", "UNDETERMINED: low coverage")])
+    gap = E6IdeaResult("C", "GAP_TARGETING", target_source="arxiv:3",
+                       aligned_sources=["arxiv:3"], labels=[("c", "PARTIALLY_ANTICIPATED")],
+                       human_verified=True)
+    failed = E6IdeaResult("D", "ANTICIPATED", known_paper="arxiv:4", failure="budget")
+    m = e6_metrics([hit, miss, gap, failed])
+    assert m["anticipation_recall"] == (1, 2)
+    assert m["any_anticipation_label_on_anticipated"] == (1, 2)
+    assert m["known_paper_in_snapshot"] == (1, 2)
+    assert m["gap_link"] == (1, 1) and m["false_anticipation"] == (0, 1)
+    assert m["incomplete_runs"] == (1, 4) and m["human_verified_ideas"] == (1, 4)

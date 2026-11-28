@@ -1,8 +1,9 @@
 """Per-key daily quota scheduler (docs/PLAN_ADDENDUM_1.md A4).
 
-Keys are held in memory only. Persisted state is keyed by provider, key index and a
-short SHA-256 fingerprint, so swapping a key in .env starts a fresh budget and the
-state file never contains a key.
+Keys are held in memory only. Keys of one provider are handed out round-robin, and a key
+that hit a per-minute limit cools down while the next key is tried (Addendum 6 0.6).
+Persisted state is keyed by provider, key index and a short SHA-256 fingerprint, so
+swapping a key in .env starts a fresh budget and the state file never contains a key.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -53,9 +55,13 @@ class _Budget:
 
 class QuotaScheduler:
     def __init__(self, state_path: Path | None = None,
-                 clock: Callable[[], datetime] = _utc_now) -> None:
+                 clock: Callable[[], datetime] = _utc_now,
+                 monotonic: Callable[[], float] = time.monotonic) -> None:
         self.state_path = state_path
         self.clock = clock
+        self.monotonic = monotonic
+        self._cursor: dict[str, int] = {}
+        self._cooling: dict[KeySlot, float] = {}
         self._slots: dict[str, list[KeySlot]] = {}
         self._keys: dict[KeySlot, str] = {}
         self._budgets: dict[str, _Budget] = {}
@@ -73,15 +79,42 @@ class QuotaScheduler:
         return self._keys[slot]
 
     def acquire(self, provider: str) -> KeySlot | None:
-        for slot in self._slots.get(provider, []):
+        """The next usable key after the last one handed out (round-robin), skipping
+        retired, over-budget and cooling keys."""
+        slots = self._slots.get(provider, [])
+        start = self._cursor.get(provider, 0)
+        now = self.monotonic()
+        for k in range(len(slots)):
+            slot = slots[(start + k) % len(slots)]
             usage = self._current(slot)
             if usage.retired:
                 continue
             if self._over_budget(provider, usage, next_request=True):
                 self.retire(slot, "daily_budget")
                 continue
+            if self._cooling.get(slot, 0.0) > now:
+                continue
+            self._cursor[provider] = (slot.index + 1) % len(slots)
             return slot
         return None
+
+    def cool(self, slot: KeySlot, seconds: float) -> None:
+        """A per-minute limit: skip this key for `seconds` (kept in memory only)."""
+        self._cooling[slot] = self.monotonic() + seconds
+
+    def end_cooling(self, provider: str) -> None:
+        """After the caller waited out the shortest cooldown, every key may be tried again."""
+        for slot in [s for s in self._cooling if s.provider == provider]:
+            del self._cooling[slot]
+
+    def cooling_wait(self, provider: str) -> float | None:
+        """Seconds until the first cooling, non-retired key of `provider` is usable again;
+        None when no key is cooling (all are retired or over budget)."""
+        now = self.monotonic()
+        waits = [until - now for slot, until in self._cooling.items()
+                 if slot.provider == provider and until > now
+                 and not self._current(slot).retired]
+        return max(0.0, min(waits)) if waits else None
 
     def record(self, slot: KeySlot, tokens: int) -> None:
         usage = self._current(slot)

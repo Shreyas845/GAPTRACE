@@ -45,6 +45,7 @@ from engines.e5_verify import formation as e5_formation
 from engines.e5_verify import verify as e5_assess
 from orchestration.deps import EngineDeps
 from orchestration.state import RunState
+from orchestration.verification import PoolBuildFailed
 
 MAX_TARGETED_ROUNDS = 2
 
@@ -164,7 +165,9 @@ def graph_passages(state: RunState, conditions: Sequence[Any], deps: EngineDeps,
     return out, coverage
 
 
-def build_graph(deps: EngineDeps) -> Any:
+def build_graph(deps: EngineDeps, *, until: str | None = None) -> Any:
+    """The compiled workflow. `until="e5_form"` stops after gaps and frozen conditions
+    (prebuild-pools uses it to know which pools a run of this idea needs)."""
     def ctx(state: RunState) -> EngineContext:
         run = state["run"]
         return EngineContext(run_id=run.run_id, as_of=run.as_of_date, is_mock=deps.is_mock,
@@ -265,19 +268,33 @@ def build_graph(deps: EngineDeps) -> Any:
             if gap.gap_id in incomplete:
                 continue
             conds = [c for c in state["conditions"] if c.gap_id == gap.gap_id]
-            passages, coverage = graph_passages(state, conds, deps, gap.source_paper_ids)
             source = state["papers"].get(gap.source_paper_ids[0]) if gap.source_paper_ids \
                 else None
-            result = e5_assess.assess_gap(
-                context, gap, conds, passages, coverage, source.title if source else "",
-                deps.retriever.canonical_text, deps.llm, deps.nli, deps.profile.e5,
-                samples=3 if deps.profile.name == "full" else 1,
-                second_opinion_for_all=deps.profile.name == "full")
+            if deps.pools is not None:
+                if source is None:
+                    incomplete[gap.gap_id] = "no source paper: no closure pool"
+                    continue
+                try:
+                    pooled = deps.pools.assess(context, gap, source, conds, deps.llm, deps.nli)
+                except PoolBuildFailed as exc:
+                    incomplete[gap.gap_id] = f"pool: {exc}"
+                    continue
+                result, rounds = pooled.assessment, pooled.rounds
+                notes: dict[str, Any] = {"pool_id": pooled.pool_id,
+                                         "coverage": pooled.coverage_counts}
+            else:
+                passages, coverage = graph_passages(state, conds, deps, gap.source_paper_ids)
+                result = e5_assess.assess_gap(
+                    context, gap, conds, passages, coverage, source.title if source else "",
+                    deps.retriever.canonical_text, deps.llm, deps.nli, deps.profile.e5,
+                    samples=3 if deps.profile.name == "full" else 1,
+                    second_opinion_for_all=deps.profile.name == "full")
+                rounds, notes = round_, {"coverage": coverage.__dict__}
             if result.incomplete:
                 incomplete[gap.gap_id] = result.incomplete
                 continue
-            found, verdict = e5_assess.verdict_records(context, result, search_rounds=round_,
-                                                       notes={"coverage": coverage.__dict__})
+            found, verdict = e5_assess.verdict_records(context, result, search_rounds=rounds,
+                                                       notes=notes)
             assessments += found
             verdicts += [verdict] if verdict else []
             evidence += result.evidence
@@ -292,7 +309,8 @@ def build_graph(deps: EngineDeps) -> Any:
     def route_after_verify(state: RunState) -> str:
         latest = latest_verdicts(state["verdicts"])
         undetermined = any(v.status == GapStatus.UNDETERMINED.value for v in latest.values())
-        if undetermined and state["closure_round"] < MAX_TARGETED_ROUNDS:
+        # With gap pools the widening rounds (V8) already ran inside the pool assessment.
+        if undetermined and deps.pools is None and state["closure_round"] < MAX_TARGETED_ROUNDS:
             return "e2_closure"
         return "e3_landscape"
 
@@ -307,22 +325,67 @@ def build_graph(deps: EngineDeps) -> Any:
                                                        deps.retriever.snapshot_id)
         return {"landscape": landscape}
 
+    def prior_art(state: RunState) -> e6_align.PriorArt:
+        meta = getattr(deps.retriever, "papers", {})
+        papers = state["papers"]
+        full = {d.paper_id for d in state["documents"].values() if d.has_full_text}
+
+        def available(pid: str) -> Any:
+            if pid in meta and hasattr(meta[pid], "available"):
+                return meta[pid].available
+            paper = papers.get(pid)
+            return paper and (paper.first_version_date or paper.published_date)
+
+        return e6_align.PriorArt(chunks_of=deps.retriever.paper_chunks,
+                                 text_of=deps.retriever.canonical_text,
+                                 available_of=available, full_text_of=lambda p: p in full)
+
     def align_node(state: RunState) -> dict[str, Any]:
-        claims = e6_align.assess_claims(
+        """E6 (Addendum 6 B1): features from one private LLM call per claim, labels from
+        engines/e6_align/rules.py."""
+        evidence = state["evidence"]
+        competitor = [e for e in evidence.values() if "claim=" in (e.rationale or "")]
+        result = e6_align.assess_claims(
             ctx(state), state["idea"], state["gaps"], state["conditions"],
-            list(latest_verdicts(state["verdicts"]).values()), list(state["papers"].values()),
-            state["roles"], deps.reranker)
-        return {"claim_assessments": claims, "records": claims}
+            list(latest_verdicts(state["verdicts"]).values()), state["papers"],
+            state["roles"], competitor, evidence, prior_art(state), deps.llm, deps.nli,
+            deps.reranker, deps.profile.e6, max_candidates=deps.profile.e4_papers_per_role)
+        new = {e.evidence_id: e for e in result.evidence if e.evidence_id not in evidence}
+        return {"claim_assessments": result.claims, "e6_evidence": new,
+                "e6_details": result.details,
+                "e6_stats": {"llm_calls": result.llm_calls, "failures": result.failures},
+                "records": [*new.values(), *result.claims]}
 
     def feasibility_node(state: RunState) -> dict[str, Any]:
-        profiles = e7_feasibility.assess_feasibility(ctx(state), state["idea"])
-        return {"feasibility": profiles, "records": profiles}
+        """E7 (Addendum 6 B2): a capped private loop; labels from e7 rules."""
+        measurements = deps.measure()
+        result = e7_feasibility.assess_feasibility(
+            ctx(state), state["idea"], list(state["evidence"].values()), measurements,
+            deps.llm, deps.profile.e7)
+        return {"feasibility": result.profiles, "e7_details": [result.details],
+                "e7_stats": {"llm_calls": result.llm_calls, "failures": result.failures},
+                "measurements": measurements, "records": result.profiles}
 
     def report_node(state: RunState) -> dict[str, Any]:
-        result = e8_report.build_report(
-            ctx(state), state["records"], state["gaps"], state["conditions"],
-            list(latest_verdicts(state["verdicts"]).values()), state["evidence"],
-            state["claim_assessments"], state["landscape"])
+        """E8 (Addendum 6 B3): templated sections over the run's records; the checks decide
+        whether the report may be exported."""
+        run = state["run"]
+        evidence = {**state["evidence"], **state.get("e6_evidence", {})}
+        papers = dict(state["papers"])
+        missing = {e.paper_id for e in evidence.values()} - papers.keys()
+        if missing and deps.pools is not None:
+            papers |= deps.pools.papers(missing)  # pool papers: titles for the quotes
+        result = e8_report.build_report(ctx(state), e8_report.ReportInputs(
+            records=state["records"], idea=state["idea"], landscape=state["landscape"],
+            papers=papers, gaps=state["gaps"], conditions=state["conditions"],
+            verdicts=list(latest_verdicts(state["verdicts"]).values()),
+            assessments=state["assessments"], evidence=evidence,
+            incomplete_gaps=state.get("incomplete_gaps", {}),
+            claims=state["claim_assessments"], e6_details=state.get("e6_details", []),
+            feasibility=state["feasibility"], e7_details=state.get("e7_details", []),
+            evaluation_basis=deps.evaluation_basis or {},
+            run_info={"run_id": run.run_id, "as_of": run.as_of_date,
+                      "snapshot_id": run.corpus_snapshot_id, "profile": deps.profile.name}))
         return {"report": result.report, "export_allowed": result.export_allowed,
                 "export_message": result.message, "records": [result.report]}
 
@@ -343,6 +406,9 @@ def build_graph(deps: EngineDeps) -> Any:
     graph.add_edge("e1_idea", "e2_discover")
     graph.add_edge("e2_discover", "e4_extract")
     graph.add_edge("e4_extract", "e5_form")
+    if until == "e5_form":
+        graph.add_edge("e5_form", END)
+        return graph.compile()
     graph.add_edge("e5_form", "e2_closure")
     graph.add_edge("e2_closure", "e4_closure")
     graph.add_edge("e4_closure", "e5_verify")

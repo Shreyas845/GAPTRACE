@@ -27,6 +27,7 @@ from core.db.models import (
     ChunkRow,
     CitationEdgeRow,
     DocumentTextRow,
+    GapPoolRow,
     PaperRecordRow,
     SnapshotPaperRow,
     SnapshotRow,
@@ -128,9 +129,12 @@ def run(
         = LLMMode.mock,
     max_calls: Annotated[int | None, typer.Option(
         help="LLM call budget for this run (default: the profile's max_llm_calls).")] = None,
+    offline: Annotated[bool, typer.Option(
+        help="Replay: LLM answers from the cache only and stored gap pools only; no network "
+             "(needs --llm real and a prebuilt idea).")] = False,
 ) -> None:
-    """Run the workflow and write a run folder named by run ID. E6-E8 are still stubs, so
-    their records are flagged is_mock and report export is refused."""
+    """Run the workflow and write a run folder named by run ID, with report.md and
+    report.pdf when every export check passes (mock runs are never exported)."""
     text = _idea_text(idea_file, idea_id)
     if llm is LLMMode.real:
         from orchestration.verification import expected_e5_calls
@@ -145,7 +149,8 @@ def run(
         outcome = run_pipeline(idea_text=text, as_of=as_of.date(), profile=profile.value,
                                runs_dir=runs_dir, store_db=db, snapshot_id=snapshot,
                                real_llm=llm is LLMMode.real, max_calls=max_calls,
-                               idea_id=idea_id)
+                               idea_id=idea_id, echo=lambda m: typer.echo(m, err=True),
+                               offline=offline)
     except OperationalError:
         typer.echo("Database not reachable. Start it with: docker compose up -d "
                    "(or pass --no-db).", err=True)
@@ -179,8 +184,172 @@ def run(
         typer.echo(f"  {name}: {n}")
     for v in outcome.final_verdicts:
         typer.echo(f"Gap {v.gap_id}: {v.status} after {v.search_rounds} targeted round(s)")
+    for gap_id, reason in (summary.get("incomplete_gaps") or {}).items():
+        typer.echo(f"Gap {gap_id}: INCOMPLETE ({reason[:160]})")
+    from contracts import ClaimAssessment
+    from engines.e6_align import internal_label
+
+    for c in outcome.records:
+        if isinstance(c, ClaimAssessment):
+            typer.echo(f"Claim {c.claim_id}: anticipation {internal_label(c)}; "
+                       f"gap alignment {c.gap_alignment}; outcome {c.gap_outcome}")
     typer.echo(f"Stored in database: {'yes' if outcome.stored_in_db else 'no (--no-db)'}")
     typer.echo(outcome.export_message)
+    for path in summary["export"].get("paths") or []:
+        typer.echo(f"Exported: {path}")
+
+
+@app.command("prebuild-pools")
+def prebuild_pools(
+    as_of: Annotated[datetime, typer.Option(formats=["%Y-%m-%d"],
+                                            help="As-of date, YYYY-MM-DD.")],
+    snapshot: Annotated[str, typer.Option(help="Corpus snapshot to retrieve from.")],
+    idea_file: Annotated[Path | None, typer.Option(exists=True, dir_okay=False,
+                                                   readable=True)] = None,
+    idea_id: Annotated[str | None, typer.Option(
+        help="A dev idea ID from data/gold/dev (read only), instead of --idea-file.")] = None,
+    profile: Annotated[Profile, typer.Option(help="Depth profile.")] = Profile.fast,
+    max_calls: Annotated[int | None, typer.Option(
+        help="LLM call budget for E1, E4 and condition forming.")] = None,
+) -> None:
+    """Build and cache the closure pool of every gap a run of this idea would verify
+    (Addendum 6 0.5): E1 -> E2 -> E4 -> E5 forming with the real LLM (cached), then each
+    gap's pool is found or built. A later `run` with the same idea, snapshot, as-of and
+    profile reuses these pools and the cached LLM answers."""
+    from contracts import RunContext
+    from core.config import config_hash
+    from core.provenance import producer_name, stamp
+    from orchestration.deps import build_snapshot_deps
+    from orchestration.graph import build_graph
+    from orchestration.verification import PoolBuildFailed
+
+    text = _idea_text(idea_file, idea_id)
+    settings = get_settings()
+    configure_logging(console=False, secrets=settings.all_secrets())
+    depth = PROFILES[profile.value]
+    budget = max_calls or depth.max_llm_calls
+    typer.echo(f"Expected work (upper bounds): LLM calls for E1, E4 and conditions within the "
+               f"budget {budget}; up to {depth.e5_max_gaps} gap pools of {depth.pool_size} "
+               "papers each (stored pools are reused, no fetch)")
+    deps = build_snapshot_deps(settings, depth, snapshot, real_llm=True, max_calls=budget,
+                               pools=True, echo=lambda m: typer.echo(m, err=True))
+    assert deps.pools is not None
+    rid = new_run_id()
+    run_ctx = RunContext(as_of_date=as_of.date(), corpus_snapshot_id=snapshot,
+                         config_hash=config_hash(settings),
+                         **stamp(run_id=rid, is_mock=False,
+                                 producer=producer_name("prebuild_pools", "0.1.0")))
+    final = build_graph(deps, until="e5_form").invoke(
+        {"run": run_ctx, "idea_text": text, "records": [run_ctx]},
+        config={"recursion_limit": 50})
+    ctx = EngineContext(run_id=rid, as_of=as_of.date(), is_mock=False, profile=depth,
+                        corpus_snapshot_id=snapshot)
+    typer.echo(f"{len(final['gaps'])} gap(s) with frozen conditions")
+    failed = 0
+    for gap in final["gaps"]:
+        source = final["papers"].get(gap.source_paper_ids[0]) if gap.source_paper_ids else None
+        frozen = [c for c in final["conditions"] if c.gap_id == gap.gap_id]
+        if source is None:
+            typer.echo(f"  {gap.gap_id}: no source paper, no pool")
+            failed += 1
+            continue
+        started = time.monotonic()
+        try:
+            pool = deps.pools.pool_id(ctx, gap, source, frozen)
+        except PoolBuildFailed as exc:
+            typer.echo(f"  {gap.gap_id}: pool failed: {exc}")
+            failed += 1
+            continue
+        with Session(_engine()) as session:
+            row = session.get(GapPoolRow, pool)
+            cov = dict(row.coverage) if row else {}
+        typer.echo(f"  {gap.gap_id}: pool {pool} ({time.monotonic() - started:.0f}s) "
+                   f"selected {cov.get('selected')}, full text {cov.get('parsed_full_text')}, "
+                   f"conditions {len(frozen)}")
+    for provider, row_ in llm_call_counts(deps.usage.records).items():
+        typer.echo(f"LLM {provider}: {row_['calls']} calls, {row_['cache_hits']} cache hits, "
+                   f"{row_['failed']} failed")
+    if failed:
+        raise typer.Exit(1)
+
+
+@app.command()
+def prebuild(
+    as_of: Annotated[datetime, typer.Option(formats=["%Y-%m-%d"],
+                                            help="As-of date, YYYY-MM-DD.")],
+    snapshot: Annotated[str, typer.Option(help="Corpus snapshot to retrieve from.")],
+    idea_id: Annotated[str | None, typer.Option(help="A dev idea ID (read only).")] = None,
+    idea_file: Annotated[Path | None, typer.Option(exists=True, dir_okay=False)] = None,
+    profile: Annotated[Profile, typer.Option(help="Depth profile.")] = Profile.fast,
+    max_calls: Annotated[int | None, typer.Option(help="LLM call budget of the real run.")]
+        = None,
+) -> None:
+    """Demo support (Addendum 6 B5): one real run caches everything for this idea (gap
+    pools, every LLM answer, verdicts, report), then an offline replay checks that the
+    same run works with no network. Prints both runs' verdicts and any cache miss."""
+    text = _idea_text(idea_file, idea_id)
+    outcomes = []
+    for offline in (False, True):
+        typer.echo(f"== {'offline replay' if offline else 'real run'} ==")
+        outcome = run_pipeline(idea_text=text, as_of=as_of.date(), profile=profile.value,
+                               snapshot_id=snapshot, real_llm=True, max_calls=max_calls,
+                               idea_id=idea_id, echo=lambda m: typer.echo(m, err=True),
+                               offline=offline)
+        outcomes.append(outcome)
+        for provider, row in outcome.summary["llm_calls"].items():
+            typer.echo(f"  LLM {provider}: {row['calls']} calls, {row['cache_hits']} cache "
+                       f"hits, {row['failed']} failed")
+        for v in outcome.final_verdicts:
+            typer.echo(f"  Gap {v.gap_id}: {v.status}")
+        for gap_id, reason in (outcome.summary.get("incomplete_gaps") or {}).items():
+            typer.echo(f"  Gap {gap_id}: INCOMPLETE ({reason[:120]})")
+        typer.echo(f"  {outcome.export_message} Run folder: {outcome.run_dir}")
+    real, replay = outcomes
+
+    def labels(o: Any) -> set[tuple[str, str]]:
+        return {(d["claim_id"], d["label"]) for d in json.loads(
+            (o.run_dir / "details.json").read_text(encoding="utf-8"))
+            if d.get("engine") == "e6_align"}
+
+    real_verdicts = {(v.gap_id, v.status) for v in real.final_verdicts}
+    same = real_verdicts == {(v.gap_id, v.status) for v in replay.final_verdicts}
+    same_e6 = labels(real) == labels(replay)
+    misses = sum(row["failed"] for row in replay.summary["llm_calls"].values())
+    failures = [*real.summary["e6"].get("failures", []), *real.summary["e7"].get("failures", [])]
+    typer.echo(f"Offline replay reproduces the verdicts: {'yes' if same else 'NO'}; the E6 "
+               f"labels: {'yes' if same_e6 else 'NO'}; cache misses in the replay: {misses}; "
+               f"E6/E7 failures in the real run: {len(failures)}; replay export allowed: "
+               f"{replay.export_allowed}")
+    for f in failures:
+        typer.echo(f"  real-run failure: {f[:160]}")
+    if not same or not same_e6 or misses or failures or not replay.export_allowed:
+        raise typer.Exit(1)
+
+
+@app.command()
+def serve(
+    port: Annotated[int, typer.Option(help="Port on 127.0.0.1.")] = 8765,
+    snapshot: Annotated[str | None, typer.Option(help="Default snapshot in the form.")] = None,
+    as_of: Annotated[str, typer.Option(help="Default as-of date in the form.")] = "2026-12-01",
+    timeout_minutes: Annotated[int, typer.Option(help="Job timeout.")] = 90,
+) -> None:
+    """Start the local API and web UI on http://127.0.0.1:PORT (laptop only, no cloud)."""
+    import uvicorn
+
+    from api.app import create_app
+    from api.jobs import JobManager
+
+    settings = get_settings()
+    configure_logging(console=False, secrets=settings.all_secrets())
+    ideas = load_ideas(settings.gold_dev_dir).valid  # read only (C9); never the sealed set
+    manager = JobManager(run_pipeline, settings.runs_dir, timeout_s=timeout_minutes * 60,
+                         idea_lookup=lambda i: _idea_text(None, i),
+                         secrets=settings.all_secrets())
+    defaults = {"snapshot": snapshot, "as_of": as_of, "mode": "offline",
+                "idea_ids": [i.idea_id for i in ideas]}
+    typer.echo(f"GapTrace UI: http://127.0.0.1:{port}/ (Ctrl+C to stop)")
+    uvicorn.run(create_app(manager, defaults=defaults), host="127.0.0.1", port=port,
+                log_level="warning")
 
 
 @app.command("list-models")
@@ -1382,6 +1551,77 @@ def gold_check() -> None:
         typer.echo(f"  {row.file}:{row.line} {row.row_id}: {'; '.join(row.errors)}")
     typer.echo(f"Ideas: {len(ideas.valid)} valid, {len(ideas.skipped)} skipped, "
                f"{len(ideas.invalid)} invalid")
+
+
+@app.command("eval-e6")
+def eval_e6(
+    as_of: Annotated[datetime, typer.Option(formats=["%Y-%m-%d"])] = datetime(2026, 12, 1),
+    snapshot: Annotated[list[str] | None, typer.Option(
+        help="Snapshot to use for its domain (repeatable); else the domain's latest.")] = None,
+    reuse: Annotated[list[str] | None, typer.Option(
+        help="IDEA=RUN_ID: score an earlier run folder instead of running again.")] = None,
+    profile: Annotated[Profile, typer.Option()] = Profile.fast,
+    llm: Annotated[LLMMode, typer.Option()] = LLMMode.real,
+    max_calls: Annotated[int | None, typer.Option(help="LLM call budget per run.")] = None,
+) -> None:
+    """E6 on the dev ideas that name an anticipating paper or a target gap row (Addendum 6
+    C2). Each idea is run end to end (pools and LLM answers are cached); gold is read only
+    in eval/. Prints n/N with HUMAN_VERIFIED counts; no significance is claimed."""
+    from contracts import GapObject, PaperRole
+    from eval.e6_eval import e6_metrics, eval_ideas, fill_from_run
+
+    settings = get_settings()
+    configure_logging(console=False, secrets=settings.all_secrets())
+    engine = _engine()
+    with Session(engine) as session:
+        chosen = {session.scalar(select(SnapshotRow.domain)
+                                 .where(SnapshotRow.snapshot_id == s)): s for s in snapshot or []}
+    reused = dict(r.split("=", 1) for r in reuse or [])
+    domains = {i.idea_id: i.domain for i in load_ideas(settings.gold_dev_dir).valid}
+    results = eval_ideas(settings.gold_dev_dir)
+    typer.echo(f"Ideas in scope: {[r.idea_id for r in results]}")
+    for res in results:
+        domain = domains[res.idea_id]
+        snap = chosen.get(domain) or latest_snapshot(engine, domain)
+        if snap is None:
+            res.failure = f"no snapshot for domain {domain}"
+            continue
+        if res.known_paper:
+            ref = parse_paper_ref(res.known_paper)
+            res.known_in_snapshot = ref is not None and resolve_paper(engine, snap, ref) is not None
+        try:
+            if res.idea_id in reused:
+                run_dir = settings.runs_dir / reused[res.idea_id]
+                run_id = reused[res.idea_id]
+            else:
+                outcome = run_pipeline(idea_text=_idea_text(None, res.idea_id), idea_id=res.idea_id,
+                                       as_of=as_of.date(), profile=profile.value,
+                                       snapshot_id=snap, real_llm=llm == LLMMode.real,
+                                       max_calls=max_calls,
+                                       echo=lambda m: typer.echo(m, err=True))
+                run_dir, run_id = outcome.run_dir, outcome.run_id
+            records: list[Any] = []
+            for name, cls in (("PaperRecord", PaperRecord), ("GapObject", GapObject),
+                              ("PaperRole", PaperRole)):
+                path = run_dir / "contracts" / f"{name}.json"
+                if path.exists():
+                    records += [cls.model_validate(o)
+                                for o in json.loads(path.read_text(encoding="utf-8"))]
+            details = json.loads((run_dir / "details.json").read_text(encoding="utf-8"))
+            fill_from_run(res, run_id, records, details)
+        except (CallBudgetExhausted, NoProviderAvailable, OSError) as exc:
+            res.failure = f"{type(exc).__name__}: {exc}"[:200]
+        typer.echo(f"{res.idea_id} ({res.idea_type}, {snap}) run {res.run_id}: "
+                   f"labels {res.labels}; alignment {res.alignments}; "
+                   f"known {res.known_paper or res.target_source}: in snapshot "
+                   f"{res.known_in_snapshot}, among candidates {res.known_in_candidates}, "
+                   f"named {res.anticipation_hit}, gap link {res.gap_link_hit}"
+                   + (f"; FAILED {res.failure}" if res.failure else ""))
+    typer.echo("| Metric | n/N |")
+    typer.echo("| --- | --- |")
+    for name, (n, total) in e6_metrics(results).items():
+        typer.echo(f"| {name} | {n}/{total} |")
+    typer.echo("Dev ideas only (the sealed set is never opened); counts, no significance.")
 
 
 @app.command("gpu-check")

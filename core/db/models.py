@@ -507,6 +507,26 @@ class VerdictDetailRow(Base):
     is_mock: Mapped[bool] = mapped_column(Boolean, nullable=False)
 
 
+class AssessmentDetailRow(Base):
+    """E6 and E7 records the frozen contracts cannot hold (D-163, D-170): the internal
+    label (E6 UNDETERMINED included), reason codes, rules version, features, cited quotes
+    with offsets, and E7's labelled items. One row per claim (E6) or idea (E7) per run.
+    Append-only."""
+
+    __tablename__ = "assessment_details"
+    __append_only__ = True
+
+    detail_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    engine: Mapped[str] = mapped_column(String(32), nullable=False)
+    subject_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    label: Mapped[str | None] = mapped_column(String(40))
+    rules_version: Mapped[str | None] = mapped_column(String(32))
+    details: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    is_mock: Mapped[bool] = mapped_column(Boolean, nullable=False)
+
+
 class GapPoolRow(Base):
     """A closure-candidate pool for one gap up to `as_of_max` (Addendum 4 D6). Append-only."""
 

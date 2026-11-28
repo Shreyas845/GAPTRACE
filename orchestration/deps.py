@@ -4,7 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from adapters.embedder import Embedder
 from adapters.mocks import MockEmbedder, MockNLI, MockReranker, MockScholarlySource
@@ -27,13 +27,34 @@ from engines.e5_verify.conditions.mock import (
     mock_second_opinion,
 )
 from engines.e5_verify.verify import SecondOpinion
+from engines.e6_align import AnticipationAnswer
+from engines.e6_align.mock import mock_anticipation
+from engines.e7_feasibility import FeasibilityItems
+from engines.e7_feasibility.measure import fixture_measurements, measure_hardware
+from engines.e7_feasibility.mock import mock_feasibility
 
 MOCK_RESPONDERS: dict[Any, Any] = {E1Output: mock_e1_output, GapItems: mock_gap_items,
                                    CompetitorItems: mock_competitor_items,
                                    ClosureItems: mock_closure_items,
                                    ConditionDrafts: mock_condition_drafts,
                                    CriticNotes: mock_critic_notes,
-                                   SecondOpinion: mock_second_opinion}
+                                   SecondOpinion: mock_second_opinion,
+                                   AnticipationAnswer: mock_anticipation,
+                                   FeasibilityItems: mock_feasibility}
+
+
+class PoolProvider(Protocol):
+    """Gap closure pools for E5 in the workflow (Addendum 6 0.5; orchestration.verification
+    .GraphPools). `assess` returns a PoolAssessment; failures raise PoolBuildFailed."""
+
+    def assess(self, ctx: Any, gap: Any, source: Any, frozen: Any, llm: Any,
+               nli: Any) -> Any: ...
+
+    def pool_id(self, ctx: Any, gap: Any, source: Any, frozen: Any) -> str: ...
+
+    def papers(self, paper_ids: Any) -> dict[str, Any]:
+        """Stored PaperRecords of pool papers (for titles in the report)."""
+        ...
 
 
 @dataclass
@@ -47,6 +68,9 @@ class EngineDeps:
     profile: DepthProfile
     is_mock: bool
     clock: Callable[[], datetime] = utc_now
+    pools: PoolProvider | None = None
+    measure: Callable[[], dict[str, dict[str, Any]]] = fixture_measurements
+    evaluation_basis: dict[str, Any] | None = None
 
 
 def _mock_llm(settings: Settings, usage: UsageLog) -> LLMClient:
@@ -64,22 +88,44 @@ def build_mock_deps(settings: Settings, profile: DepthProfile, corpus_dir: Path)
 
 
 def build_snapshot_deps(settings: Settings, profile: DepthProfile, snapshot_id: str, *,
-                        real_llm: bool = False, max_calls: int | None = None) -> EngineDeps:
-    """Real retrieval over a stored snapshot. With `real_llm`, E1 and E4 call the providers in
-    .env (budget: `max_calls`, default the profile's max_llm_calls) and the run is not a mock
-    run; E5-E8 are still stubs and flag their own records is_mock (D-105)."""
-    from orchestration.services import make_embedder, make_llm, make_reranker
+                        real_llm: bool = False, max_calls: int | None = None,
+                        pools: bool = False,
+                        echo: Callable[[str], None] | None = None,
+                        offline: bool = False) -> EngineDeps:
+    """Real retrieval over a stored snapshot. With `real_llm`, the LLM roles call the
+    providers in .env (budget: `max_calls`, default the profile's max_llm_calls) and the run
+    is not a mock run. With `pools`, E5 verifies each gap on its cached closure pool (built
+    on first use, like verify-gap) instead of this run's snapshot hits (Addendum 6 0.5)."""
+    from orchestration.services import (
+        make_build_services,
+        make_embedder,
+        make_llm,
+        make_reranker,
+    )
+    from orchestration.verification import GraphPools
 
     embedder, reranker = make_embedder(settings), make_reranker(settings)
     retriever = SnapshotRetriever(make_engine(settings.database_url), snapshot_id, embedder,
                                   reranker, query_instruction=settings.embedder_query_instruction,
                                   targeted_min_score=settings.targeted_min_rerank_score)
     if real_llm:
-        llm = make_llm(settings, max_calls=max_calls or profile.max_llm_calls, command="run")
+        llm = make_llm(settings, max_calls=max_calls or profile.max_llm_calls, command="run",
+                       offline=offline)
         usage = llm.usage
     else:
         usage = UsageLog()
         llm = _mock_llm(settings, usage)
+    provider = None
+    if pools:
+        svc = make_build_services(settings, profile, run_id="pending", echo=echo or _quiet,
+                                  engine=retriever.engine, embedder=embedder)
+        provider = GraphPools(svc, reranker, settings.embedder_query_instruction,
+                              offline=offline)
     return EngineDeps(llm=llm, usage=usage, nli=CrossEncoderNLI(settings.nli_model),
                       embedder=embedder, reranker=reranker, retriever=retriever,
-                      profile=profile, is_mock=not real_llm)
+                      profile=profile, is_mock=not real_llm, pools=provider,
+                      measure=measure_hardware if real_llm else fixture_measurements)
+
+
+def _quiet(message: str) -> None:
+    return None

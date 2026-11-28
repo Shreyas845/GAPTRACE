@@ -231,3 +231,116 @@ def test_rate_limited_and_failed_requests_are_logged_as_failed_attempts(tmp_path
         c.structured([{"role": "user", "content": "x"}], Answer, schema_version="s1")
     failed = [u for u in c.usage.records if u.get("failed")]
     assert [(u["provider"], u["failed"]) for u in failed] == [("groq", "http_429_too_large")]
+
+
+# Addendum 6 0.6: key rotation, and the optional local Ollama provider (D-164).
+
+def test_a_minute_limited_key_hands_over_to_the_next_key_without_waiting(
+        tmp_path: Path) -> None:
+    tpm = (429, {"error": {"message": "Rate limit reached for model `m` on tokens per minute "
+                                      "(TPM): Limit 8000, Used 7000, Requested 3000."}})
+    waits: list[float] = []
+
+    def handler(key: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        return tpm if key == "k0" else ok(key, body)
+
+    with FakeOpenAIServer(handler) as groq:
+        c = LLMClient([cfg("groq", groq.base_url, keys=("k0", "k1"))],
+                      cache=LLMCache(tmp_path / "c"), scheduler=QuotaScheduler(clock=FakeClock()),
+                      sleep=waits.append)
+        result = c.structured([{"role": "user", "content": "x"}], Answer, schema_version="s1")
+        c.structured([{"role": "user", "content": "y"}], Answer, schema_version="s1")
+    assert result.provider == "groq" and waits == []
+    assert [r.key for r in groq.requests] == ["k0", "k1", "k1"]  # k0 cools, k1 serves both
+    answered = [u["key_index"] for u in c.usage.records if not u.get("failed")]
+    assert answered == [1, 1]
+
+
+def test_private_calls_alternate_between_keys(tmp_path: Path) -> None:
+    with FakeOpenAIServer(ok) as groq:
+        c = client(tmp_path, [cfg("groq", groq.base_url, keys=("k0", "k1"))])
+        for i in range(4):
+            c.structured([{"role": "user", "content": f"idea {i}"}], Answer,
+                         schema_version="s1", role="bulk", sensitivity="private")
+    assert [r.key for r in groq.requests] == ["k0", "k1", "k0", "k1"]
+
+
+def test_every_key_minute_limited_waits_once_then_falls_back(tmp_path: Path) -> None:
+    tpm = (429, {"error": {"message": "Rate limit reached ... tokens per minute (TPM)"}})
+    waits: list[float] = []
+    with FakeOpenAIServer(lambda key, body: tpm) as groq, FakeOpenAIServer(ok) as other:
+        c = LLMClient([cfg("groq", groq.base_url, keys=("k0", "k1")),
+                       cfg("ollama", other.base_url)],
+                      cache=LLMCache(tmp_path / "c"), scheduler=QuotaScheduler(clock=FakeClock()),
+                      sleep=waits.append)
+        result = c.structured([{"role": "user", "content": "x"}], Answer, schema_version="s1",
+                              role="bulk", sensitivity="private")
+    assert result.provider == "ollama" and len(waits) == 1 and 0 < waits[0] <= 60
+    assert sorted(r.key for r in groq.requests) == ["k0", "k0", "k1", "k1"]
+    assert not any(s["retired"] for s in _scheduler_status(c, "groq"))
+
+
+
+def test_the_last_provider_waits_up_to_three_minute_windows_then_answers(
+        tmp_path: Path) -> None:
+    # D-179: with no other provider to fall back to (a private call on Groq alone), a
+    # per-minute limit is waited out up to MAX_LAST_PROVIDER_WAITS times.
+    tpm = (429, {"error": {"message": "Rate limit reached ... tokens per minute (TPM)"}})
+    replies = iter([tpm, tpm, tpm, tpm, ok("k", {})])
+    waits: list[float] = []
+    with FakeOpenAIServer(lambda key, body: next(replies)) as groq:
+        c = LLMClient([cfg("groq", groq.base_url, keys=("k0", "k1"))],
+                      cache=LLMCache(tmp_path / "c"), scheduler=QuotaScheduler(clock=FakeClock()),
+                      sleep=waits.append)
+        result = c.structured([{"role": "user", "content": "x"}], Answer, schema_version="s1",
+                              role="bulk", sensitivity="private")
+    assert result.provider == "groq" and len(waits) == 2 and len(groq.requests) == 5
+
+
+def test_the_last_provider_gives_up_after_three_waits(tmp_path: Path) -> None:
+    tpm = (429, {"error": {"message": "Rate limit reached ... tokens per minute (TPM)"}})
+    waits: list[float] = []
+    with FakeOpenAIServer(lambda key, body: tpm) as groq:
+        c = LLMClient([cfg("groq", groq.base_url, keys=("k0", "k1"))],
+                      cache=LLMCache(tmp_path / "c"), scheduler=QuotaScheduler(clock=FakeClock()),
+                      sleep=waits.append)
+        with pytest.raises(NoProviderAvailable, match="per minute"):
+            c.structured([{"role": "user", "content": "x"}], Answer, schema_version="s1",
+                         role="bulk", sensitivity="private")
+    assert len(waits) == 3 and all(0 < w <= 60 for w in waits) and len(groq.requests) == 8
+
+ALL_WITH_OLLAMA = ["groq", "cerebras", "google_ai_studio", "openrouter", "ollama"]
+
+
+@pytest.mark.parametrize("role", ["bulk", "long_public", "fallback", "second_opinion"])
+def test_ollama_serves_private_calls_only_and_private_never_reaches_google_or_openrouter(
+        role: str) -> None:
+    private = provider_order(role, "private", available=ALL_WITH_OLLAMA)
+    public = provider_order(role, "public", available=ALL_WITH_OLLAMA)
+    assert "ollama" in private and "ollama" not in public
+    assert not {"google_ai_studio", "openrouter"} & set(private)
+    assert private.index("groq") < private.index("ollama")  # Groq first, local fallback
+
+
+def test_ollama_is_off_by_default_and_never_gets_public_prompts(tmp_path: Path) -> None:
+    from core.config import Settings
+
+    assert Settings(_env_file=None).ollama_config() is None
+    with FakeOpenAIServer(ok) as local, FakeOpenAIServer(ok) as groq:
+        c = client(tmp_path, [cfg("ollama", local.base_url), cfg("groq", groq.base_url)])
+        c.structured([{"role": "user", "content": "public gap text"}], Answer,
+                     schema_version="s1")
+        c.structured([{"role": "user", "content": "public"}], Answer, schema_version="s2",
+                     providers=["ollama", "groq"])
+        assert local.requests == []
+        c.structured([{"role": "user", "content": "my idea"}], Answer, schema_version="s3",
+                     providers=["ollama"], sensitivity="private")
+    assert len(local.requests) == 1
+
+
+def test_private_calls_never_reach_cerebras_or_any_unlisted_provider() -> None:
+    """B6 (D-174): idea text only to Groq and local providers."""
+    for role in ("bulk", "long_public", "fallback", "second_opinion"):
+        assert provider_order(role, "private", available=ALL_WITH_OLLAMA + ["newcloud"]) == [
+            "groq", "ollama"]
+        assert "cerebras" in provider_order(role, "public", available=ALL_WITH_OLLAMA)

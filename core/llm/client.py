@@ -29,13 +29,14 @@ from core.llm.cache import LLMCache, cache_key
 from core.llm.mock import MOCK_MODEL, MOCK_PROVIDER, MockLLM
 from core.llm.prompts import Prompt
 from core.llm.quota import KeySlot, QuotaScheduler
-from core.llm.routing import PRIVATE_FORBIDDEN, provider_order
+from core.llm.routing import PRIVATE_ALLOWED, PRIVATE_FORBIDDEN, PRIVATE_ONLY, provider_order
 from core.logging import current_run_id, get_logger, log_event
 
 logger = get_logger("llm")
 
 Message = dict[str, str]
 MAX_RETRY_AFTER_WAIT = 60.0  # per-minute limits reset within a minute (D-099)
+MAX_LAST_PROVIDER_WAITS = 3  # minute windows waited when no other provider may answer (D-179)
 
 
 class LLMError(RuntimeError):
@@ -152,8 +153,9 @@ class LLMClient:
                  scheduler: QuotaScheduler, http: httpx.Client | None = None,
                  mock: MockLLM | None = None, usage: UsageLog | None = None,
                  timeout: float = 60.0, max_calls: int | None = None,
-                 sleep: Callable[[float], None] = time.sleep) -> None:
+                 sleep: Callable[[float], None] = time.sleep, offline: bool = False) -> None:
         self.providers = {p.name: p for p in providers}
+        self.offline = offline  # B5: answer from the cache only, never the network
         self.order = [p.name for p in providers]
         self.cache = cache
         self.scheduler = scheduler
@@ -176,13 +178,15 @@ class LLMClient:
                     sensitivity: str, exclude: Sequence[str]) -> list[ProviderConfig]:
         if providers is not None:
             names = [n for n in providers if n not in exclude]
-            if sensitivity == "private":
-                names = [n for n in names if n not in PRIVATE_FORBIDDEN]
+            banned = PRIVATE_FORBIDDEN if sensitivity == "private" else PRIVATE_ONLY
+            names = [n for n in names if n not in banned
+                     and (sensitivity == "public" or n in PRIVATE_ALLOWED)]
         elif role is not None:
             names = provider_order(role, sensitivity, available=self.order, exclude=exclude)
         else:
             names = provider_order("bulk", sensitivity, available=self.order, exclude=exclude) \
-                if sensitivity == "private" else [n for n in self.order if n not in exclude]
+                if sensitivity == "private" else [n for n in self.order
+                                                  if n not in exclude and n not in PRIVATE_ONLY]
         usable = []
         for name in names:
             config = self.providers.get(name)
@@ -225,10 +229,29 @@ class LLMClient:
                 return LLMResult(value, config.name, config.model, p_hash, True, False,
                                  **ident)
 
+        if self.offline:
+            # Counted as a failed call, so a replay reports every cache miss (B5).
+            self.usage.add(provider="offline_cache", model="-", failed="offline_cache_miss",
+                           **ident)
+            raise NoProviderAvailable("offline mode: no cached answer for this prompt")
         reasons: list[str] = []
         for config in usable:
-            waited = False
-            while (slot := self.scheduler.acquire(config.name)) is not None:
+            waits_left = MAX_LAST_PROVIDER_WAITS if config is usable[-1] else 1
+            while True:
+                slot = self.scheduler.acquire(config.name)
+                if slot is None:
+                    wait = self.scheduler.cooling_wait(config.name)
+                    if wait is not None and waits_left > 0:
+                        # Every key hit its per-minute limit: wait for the first one, once
+                        # when another provider can take the call, else up to 3 times.
+                        waits_left -= 1
+                        self.sleep(min(wait, MAX_RETRY_AFTER_WAIT))
+                        self.scheduler.end_cooling(config.name)
+                        continue
+                    reasons.append(f"{config.name}: " + (
+                        "every key rate-limited (per minute)" if wait is not None
+                        else "all keys retired or over budget"))
+                    break
                 started = time.perf_counter()
                 try:
                     value, content, tokens = self._call_with_retry(
@@ -239,18 +262,21 @@ class LLMClient:
                                    **ident)
                     short = (limited.retry_after is not None
                              and limited.retry_after <= MAX_RETRY_AFTER_WAIT)
-                    if limited.kind == "too_large" or (limited.kind == "minute" and waited):
+                    if limited.kind == "too_large":
                         # The key is fine; this request cannot go to this provider now.
                         reasons.append(f"{config.name}: HTTP 429 {limited.kind}")
                         log_event(logger, "llm_provider_skipped", provider=config.name,
                                   model=config.model, reason=f"429 {limited.kind}",
                                   detail=limited.message[:200])
                         break
-                    if limited.kind != "daily" and not waited and (
-                            short or limited.kind == "minute"):
-                        waited = True
-                        self.sleep(limited.retry_after if short and limited.retry_after
-                                   else MAX_RETRY_AFTER_WAIT)
+                    if limited.kind != "daily" and (short or limited.kind == "minute"):
+                        # Cool this key and try the provider's next key; when all are
+                        # cooling, the loop above waits once (Addendum 6 0.6).
+                        self.scheduler.cool(slot, limited.retry_after if short
+                                            and limited.retry_after else MAX_RETRY_AFTER_WAIT)
+                        log_event(logger, "llm_key_cooling", provider=config.name,
+                                  model=config.model, key_index=slot.index,
+                                  reason=f"http_429_{limited.kind}")
                         continue
                     self.scheduler.retire(slot, f"http_429_{limited.kind}")
                     log_event(logger, "llm_key_retired", provider=config.name,
@@ -272,8 +298,6 @@ class LLMClient:
                              latency=latency, key_index=slot.index)
                 return LLMResult(value, config.name, config.model, p_hash, False, False,
                                  tokens, latency, **ident)
-            else:
-                reasons.append(f"{config.name}: all keys retired or over budget")
         detail = "; ".join(reasons) or "no configured provider has a key and a pinned model"
         raise NoProviderAvailable(f"No provider answered ({detail})")
 

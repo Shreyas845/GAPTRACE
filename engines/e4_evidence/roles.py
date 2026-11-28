@@ -182,39 +182,43 @@ def _extractor(prompt: Prompt, kind: str) -> str:
     return f"e4-{kind}/{prompt.version}+{prompt.sha256[:8]}+{MATCHER_VERSION}"
 
 
-class _Verifier:
+class QuoteVerifier:
     """Finds quotes in canonical text and builds EvidenceRecords for the verified ones."""
 
     def __init__(self, ctx: EngineContext, paper: PaperRecord, chunks: Sequence[Chunk],
-                 text_of: TextOf, stats: E4Stats, extractor: str, abstract_only: bool) -> None:
+                 text_of: TextOf, stats: E4Stats, extractor: str, abstract_only: bool,
+                 engine: str = ENGINE, version: str = VERSION) -> None:
+        self.engine, self.version = engine, version
         self.ctx, self.paper, self.chunks = ctx, paper, list(chunks)
         self.text_of, self.stats = text_of, stats
         self.extractor, self.abstract_only = extractor, abstract_only
         self.records: dict[str, EvidenceRecord] = {}
 
     def add(self, chunk: Chunk | None, quote: str, evidence_type: EvidenceType,
-            rationale: str | None, confidence: float) -> None:
+            rationale: str | None, confidence: float) -> str | None:
+        """The verified record's evidence ID, or None when the quote is not found."""
         self.stats.proposed += 1
         located = self._locate(chunk, quote) if chunk is not None else None
         if located is None:
             self.stats.dropped_unverified += 1
-            return
+            return None
         text, start, end, owner, case_folded = located
         self.stats.verified += 1
         stored = text[start:end]
         eid = evidence_id(owner.chunk_id, evidence_type.value, start, end, self.extractor)
         if eid in self.records:
-            return
+            return eid
         self.records[eid] = EvidenceRecord(
             evidence_id=eid, paper_id=self.paper.paper_id, chunk_id=owner.chunk_id,
             evidence_type=evidence_type, quote=stored, char_start=start, char_end=end,
             quote_verified=True, abstract_only=self.abstract_only, rationale=rationale,
             extractor_version=self.extractor, confidence=confidence,
-            **self.ctx.prov(ENGINE, VERSION))
+            **self.ctx.prov(self.engine, self.version))
         self.stats.stored += 1
         self.stats.audited_ok += int(text[start:end] == stored)
         if case_folded:
             self.stats.case_folded_ids.append(eid)
+        return eid
 
     def _locate(self, chunk: Chunk, quote: str) -> tuple[str, int, int, Chunk, bool] | None:
         canonical = self.text_of(chunk.document_id)
@@ -248,7 +252,7 @@ def extract_gap_candidates(ctx: EngineContext, paper: PaperRecord, chunks: Seque
     out = _call(llm, prompt, {"paper_title": paper.title, "passages_json": passages,
                               "max_items": str(max_items)}, GapItems, "public", stats,
                 "e4-gap-items-v1")
-    verifier = _Verifier(ctx, paper, chunks, text_of, stats, _extractor(prompt, "gap"),
+    verifier = QuoteVerifier(ctx, paper, chunks, text_of, stats, _extractor(prompt, "gap"),
                          abstract_only)
     for item in (out.items if out else [])[:max_items]:
         explicit = item.gap_type == "EXPLICIT"
@@ -263,7 +267,7 @@ def baseline_gap_candidates(ctx: EngineContext, paper: PaperRecord, chunks: Sequ
                             abstract_only: bool = False) -> tuple[list[EvidenceRecord], E4Stats]:
     """Regex-only baseline: every cue sentence in the selected chunks, no LLM."""
     stats = E4Stats(papers=1)
-    verifier = _Verifier(ctx, paper, chunks, text_of, stats, REGEX_EXTRACTOR, abstract_only)
+    verifier = QuoteVerifier(ctx, paper, chunks, text_of, stats, REGEX_EXTRACTOR, abstract_only)
     for chunk in select_gap_chunks(chunks, max_chunks):
         for match in _SENTENCE.finditer(chunk.text):
             if GAP_CUES.search(match.group(0)):
@@ -295,7 +299,7 @@ def extract_competitor_evidence(ctx: EngineContext, paper: PaperRecord,
                                   "claims_json": claims_json, "max_items": str(max_items)},
                     CompetitorItems, "private", stats, "e4-competitor-items-v1")
         items += out.items if out else []
-    verifier = _Verifier(ctx, paper, chunks, text_of, stats, _extractor(prompt, "comp"),
+    verifier = QuoteVerifier(ctx, paper, chunks, text_of, stats, _extractor(prompt, "comp"),
                          abstract_only)
     known = {c["claim_id"] for c in claims}
     for item in items[:max_items]:
@@ -323,7 +327,7 @@ def extract_closure_evidence(ctx: EngineContext, paper: PaperRecord, chunks: Seq
                               "condition_text": condition_text, "source_title": source_title,
                               "max_items": str(max_items)},
                 ClosureItems, "public", stats, "e4-closure-items-v1")
-    verifier = _Verifier(ctx, paper, chunks, text_of, stats, _extractor(prompt, "closure"),
+    verifier = QuoteVerifier(ctx, paper, chunks, text_of, stats, _extractor(prompt, "closure"),
                          abstract_only)
     for item in (out.items if out else [])[:max_items]:
         flag = "true" if item.describes_source_paper else "false"
@@ -395,7 +399,7 @@ def extract_closure_batch(ctx: EngineContext, passages: Sequence[ClosurePassage]
             stats.dropped_unverified += 1
             continue
         passage = passages[index]
-        verifier = _Verifier(ctx, passage.paper, [passage.chunk], text_of, stats, extractor,
+        verifier = QuoteVerifier(ctx, passage.paper, [passage.chunk], text_of, stats, extractor,
                              passage.abstract_only)
         flag = "true" if item.describes_source_paper else "false"
         verifier.add(passage.chunk, item.quote, EvidenceType.RESULT,

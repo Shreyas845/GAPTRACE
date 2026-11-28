@@ -1,21 +1,26 @@
 """Run the workflow once and record it (DECISIONS D-060): run folder, summary, database."""
 
+import hashlib
 import json
+import os
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from contracts import BaseContract, GapVerdict, IdeaProfile, Report, RunContext
 from contracts.ids import run_id as new_run_id
 from core.config import PROFILES, Settings, config_hash, get_settings
 from core.db import make_engine, repository
+from core.db.models import AssessmentDetailRow
 from core.logging import configure_logging, get_logger, log_event, run_context
 from core.provenance import producer_name, stamp, utc_now
-from engines import e1_idea
+from engines import e1_idea, e8_report
 from orchestration.deps import build_mock_deps, build_snapshot_deps
 from orchestration.graph import build_graph, latest_verdicts
 
@@ -53,7 +58,23 @@ def write_run_folder(run_dir: Path, records: list[BaseContract], summary: dict[s
                                           encoding="utf-8")
 
 
-def store_run(database_url: str, records: list[BaseContract], summary: dict[str, Any]) -> int:
+def detail_rows(run_id: str, is_mock: bool, details: list[dict[str, Any]]
+                ) -> list[dict[str, Any]]:
+    """E6 and E7 internal records for the append-only assessment_details table."""
+    rows = []
+    for d in details:
+        subject = str(d.get("claim_id") or d.get("subject_id"))
+        did = "AD-" + hashlib.sha256(json.dumps([d["engine"], subject, run_id]).encode()
+                                     ).hexdigest()[:16]
+        rows.append({"detail_id": did, "engine": d["engine"], "subject_id": subject,
+                     "label": d.get("label"), "rules_version": d.get("rules_version"),
+                     "details": json.loads(json.dumps(d, default=str)), "created_at": utc_now(),
+                     "run_id": run_id, "is_mock": is_mock})
+    return rows
+
+
+def store_run(database_url: str, records: list[BaseContract], summary: dict[str, Any],
+              details: list[dict[str, Any]] | None = None) -> int:
     folded = set((summary.get("e4") or {}).get("case_folded_ids") or [])
     engine = make_engine(database_url)
     try:
@@ -61,6 +82,10 @@ def store_run(database_url: str, records: list[BaseContract], summary: dict[str,
             inserted = repository.insert_many(session, records, row_extras=lambda r: (
                 {"case_folded": r.evidence_id in folded}  # type: ignore[attr-defined]
                 if type(r).__name__ == "EvidenceRecord" else {}))
+            rows = detail_rows(summary["run_id"], bool(summary["is_mock"]), details or [])
+            if rows:
+                session.execute(pg_insert(AssessmentDetailRow).values(rows)
+                                .on_conflict_do_nothing())
             repository.save_run_summary(
                 session, run_id=summary["run_id"],
                 started_at=datetime.fromisoformat(summary["started_at"]),
@@ -103,23 +128,60 @@ def llm_call_counts(usage: list[dict[str, Any]]) -> dict[str, dict[str, int]]:
     return dict(sorted(out.items()))
 
 
+class RunStopped(RuntimeError):
+    """The run was stopped between nodes (timeout or cancel); nothing was stored."""
+
+
+def stream_graph(graph: Any, state: dict[str, Any], progress: Callable[[str], None] | None,
+                 should_stop: Callable[[], bool] | None) -> dict[str, Any]:
+    final: dict[str, Any] = state
+    for mode, chunk in graph.stream(state, config={"recursion_limit": RECURSION_LIMIT},
+                                    stream_mode=["updates", "values"]):
+        if mode == "values":
+            final = chunk
+            continue
+        for node in chunk:
+            if progress:
+                progress(node)
+        if should_stop and should_stop():
+            raise RunStopped("stopped between workflow steps (timeout or cancel)")
+    return final
+
+
 def run_pipeline(*, idea_text: str, as_of: date, profile: str, runs_dir: Path | None = None,
                  mock_corpus_dir: Path | None = None, store_db: bool = True,
                  snapshot_id: str | None = None, real_llm: bool = False,
                  max_calls: int | None = None, idea_id: str | None = None,
-                 settings: Settings | None = None) -> RunOutcome:
+                 settings: Settings | None = None,
+                 echo: Callable[[str], None] | None = None,
+                 progress: Callable[[str], None] | None = None,
+                 should_stop: Callable[[], bool] | None = None,
+                 offline: bool = False, run_id: str | None = None) -> RunOutcome:
+    """One workflow run. `progress` gets each finished node's name; `should_stop` is checked
+    between nodes (a timeout stops at the next node boundary, raising RunStopped).
+    `offline` (B5) answers every LLM call from the cache and uses stored pools only."""
     settings = settings or get_settings()
     depth = PROFILES[profile]
-    run_id = new_run_id()
+    run_id = run_id or new_run_id()
     run_dir = (runs_dir or settings.runs_dir) / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     configure_logging(settings.log_level, log_file=run_dir / "run.log.jsonl", console=False,
                       secrets=settings.all_secrets())
     if real_llm and not snapshot_id:
         raise ValueError("--llm real needs --snapshot: the fixture corpus is a mock")
+    if offline:
+        os.environ["HF_HUB_OFFLINE"] = "1"  # local model files only
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
     deps = (build_snapshot_deps(settings, depth, snapshot_id, real_llm=real_llm,
-                                max_calls=max_calls) if snapshot_id
+                                max_calls=max_calls, pools=real_llm and store_db,
+                                echo=echo, offline=offline) if snapshot_id
             else build_mock_deps(settings, depth, mock_corpus_dir or settings.mock_corpus_dir))
+    try:
+        from eval.gold_loaders import evaluation_basis
+
+        deps.evaluation_basis = evaluation_basis(settings.gold_dev_dir)  # counts only (D1)
+    except (OSError, ValueError) as exc:
+        deps.evaluation_basis = {"unavailable": str(exc)[:100]}
     started_at = utc_now()
 
     with run_context(run_id):
@@ -129,10 +191,18 @@ def run_pipeline(*, idea_text: str, as_of: date, profile: str, runs_dir: Path | 
                                  producer=producer_name(ORCHESTRATOR, ORCHESTRATOR_VERSION)))
         log_event(logger, "run_started", profile=depth.name, as_of=as_of.isoformat(),
                   corpus_snapshot_id=run.corpus_snapshot_id, is_mock=deps.is_mock)
-        final = build_graph(deps).invoke(
-            {"run": run, "idea_text": idea_text, "records": [run]},
-            config={"recursion_limit": RECURSION_LIMIT})
+        final = stream_graph(build_graph(deps),
+                             {"run": run, "idea_text": idea_text, "records": [run]},
+                             progress, should_stop)
         records: list[BaseContract] = final["records"]
+        details = [*final.get("e6_details", []), *final.get("e7_details", [])]
+        report = final["report"]
+        export_paths = e8_report.export(
+            e8_report.ReportResult(report, final["export_allowed"], final["export_message"]),
+            run_dir) if final["export_allowed"] else []
+        if export_paths:
+            report = report.model_copy(update={"export_paths": export_paths})
+            records = [report if r is final["report"] else r for r in records]
         verdicts = list(latest_verdicts(final["verdicts"]).values())
         counts: dict[str, int] = defaultdict(int)
         for record in records:
@@ -163,20 +233,27 @@ def run_pipeline(*, idea_text: str, as_of: date, profile: str, runs_dir: Path | 
             "mock_records": sum(r.is_mock for r in records),
             "verdicts": [{"gap_id": v.gap_id, "status": v.status,
                           "search_rounds": v.search_rounds} for v in verdicts],
-            "export": {"allowed": final["export_allowed"], "message": final["export_message"]},
+            "export": {"allowed": final["export_allowed"], "message": final["export_message"],
+                       "paths": export_paths},
+            "e6": final.get("e6_stats", {}), "e7": final.get("e7_stats", {}),
+            "measurements": final.get("measurements", {}),
+            "incomplete_gaps": final.get("incomplete_gaps", {}),
+            "evaluation_basis": deps.evaluation_basis,
             "llm_usage": deps.usage.records,
         }
         write_run_folder(run_dir, records, summary)
+        (run_dir / "details.json").write_text(json.dumps(details, indent=2, default=str,
+                                                         ensure_ascii=False), encoding="utf-8")
         stored = False
         if store_db:
-            inserted = store_run(settings.database_url, records, summary)
+            inserted = store_run(settings.database_url, records, summary, details)
             stored = True
             log_event(logger, "run_stored", inserted=inserted, total=len(records))
         log_event(logger, "run_finished", export_allowed=final["export_allowed"],
                   export_message=final["export_message"])
 
     return RunOutcome(run_id=run_id, run_dir=run_dir, records=records, idea=final["idea"],
-                      report=final["report"], final_verdicts=verdicts,
+                      report=report, final_verdicts=verdicts,
                       export_allowed=final["export_allowed"],
                       export_message=final["export_message"], summary=summary,
                       stored_in_db=stored)

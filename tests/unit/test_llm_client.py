@@ -187,3 +187,19 @@ def test_mock_provider_is_flagged_offline_and_never_cached(tmp_path: Path) -> No
     assert result.provider == "mock"
     assert result.value.answer == "mocked"
     assert not (tmp_path / "cache").exists() or not any((tmp_path / "cache").rglob("*.json"))
+
+
+def test_offline_answers_from_the_cache_and_records_each_miss(tmp_path: Path) -> None:
+    with FakeOpenAIServer(always(VALID)) as server:
+        configs = [provider("a", server.base_url, ["k1"])]
+        make_client(tmp_path, configs).structured(MESSAGES, Answer, schema_version="s1")
+        usage = UsageLog()
+        offline = LLMClient(configs, cache=LLMCache(tmp_path / "cache"),
+                            scheduler=QuotaScheduler(clock=FakeClock()), usage=usage,
+                            offline=True)
+        assert offline.structured(MESSAGES, Answer, schema_version="s1").cached is True
+        with pytest.raises(NoProviderAvailable, match="offline"):
+            offline.structured(MESSAGES, Answer, schema_version="s2")
+    assert len(server.requests) == 1  # the replay never reached the server
+    misses = [u for u in usage.records if u.get("failed") == "offline_cache_miss"]
+    assert len(misses) == 1

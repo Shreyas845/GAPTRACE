@@ -1,0 +1,101 @@
+"""Local FastAPI app (Addendum 6 B4, D-161, D-162): submit an idea, poll the job, fetch the
+report, export it. Laptop only: `gaptrace serve` binds 127.0.0.1. The idea text goes only to
+the workflow (whose private LLM calls reach Groq or a local model, B6); it is never logged
+or echoed by these routes, and no route returns a key.
+"""
+
+from __future__ import annotations
+
+from datetime import date
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse, HTMLResponse
+from pydantic import BaseModel, Field, model_validator
+
+from api.jobs import JobManager, RunRequest
+from engines.e8_report import render_markdown
+
+STATIC = Path(__file__).resolve().parent / "static"
+
+
+class SubmitBody(BaseModel):
+    as_of: date
+    idea_text: str | None = Field(default=None, max_length=5000)
+    idea_id: str | None = Field(default=None, max_length=32)
+    snapshot: str | None = Field(default=None, max_length=64)
+    profile: Literal["fast", "full"] = "fast"
+    mode: Literal["real", "offline", "mock"] = "offline"
+    max_calls: int | None = Field(default=None, ge=1, le=2000)
+
+    @model_validator(mode="after")
+    def one_idea(self) -> SubmitBody:
+        if (self.idea_text is None) == (self.idea_id is None):
+            raise ValueError("give exactly one of idea_text or idea_id")
+        return self
+
+
+def create_app(manager: JobManager, *, defaults: dict[str, Any] | None = None) -> FastAPI:
+    app = FastAPI(title="GapTrace (local)", docs_url=None, redoc_url=None)
+
+    def job_or_404(job_id: str) -> Any:
+        job = manager.get(job_id)
+        if job is None:
+            raise HTTPException(404, "no such job")
+        return job
+
+    @app.get("/", response_class=HTMLResponse)
+    def index() -> str:
+        return (STATIC / "index.html").read_text(encoding="utf-8")
+
+    @app.get("/api/config")
+    def config() -> dict[str, Any]:
+        """Defaults for the form (snapshot, as-of, dev idea IDs); never keys."""
+        return dict(defaults or {})
+
+    @app.post("/api/runs", status_code=202)
+    def submit(body: SubmitBody) -> dict[str, Any]:
+        try:
+            job = manager.submit(RunRequest(**body.model_dump()))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        return job.view()
+
+    @app.get("/api/runs")
+    def list_runs() -> list[dict[str, Any]]:
+        return [j.view() for j in sorted(manager.jobs.values(), key=lambda j: j.created_at,
+                                         reverse=True)]
+
+    @app.get("/api/runs/{job_id}")
+    def status(job_id: str) -> dict[str, Any]:
+        view: dict[str, Any] = job_or_404(job_id).view()
+        return view
+
+    @app.get("/api/runs/{job_id}/report")
+    def report(job_id: str) -> dict[str, Any]:
+        job = job_or_404(job_id)
+        if job.outcome is None:
+            raise HTTPException(409, f"job is {job.status}; no report yet")
+        r = job.outcome.report
+        return {"report_id": r.report_id, "run_id": r.run_id, "sections": r.sections,
+                "citation_checks": r.citation_checks,
+                "wording_violations": r.wording_violations,
+                "export_allowed": job.outcome.export_allowed,
+                "export_message": job.outcome.export_message,
+                "markdown": render_markdown(r)}
+
+    @app.get("/api/runs/{job_id}/export/{fmt}")
+    def export(job_id: str, fmt: Literal["md", "pdf"]) -> FileResponse:
+        job = job_or_404(job_id)
+        if job.outcome is None:
+            raise HTTPException(409, f"job is {job.status}; no report yet")
+        if not job.outcome.export_allowed:
+            raise HTTPException(409, job.outcome.export_message)
+        path = job.outcome.run_dir / f"report.{fmt}"
+        if not path.exists():
+            raise HTTPException(404, "export file missing")
+        media = "text/markdown" if fmt == "md" else "application/pdf"
+        return FileResponse(path, media_type=media, filename=f"gaptrace-{job_id}.{fmt}")
+
+    return app

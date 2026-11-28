@@ -15,6 +15,7 @@ these needs a `DECISIONS.md` entry and a schema-version bump (CLAUDE.md 5.2 rule
 | P-7 | EvidenceRecord | `features` | dict[str, str or number or bool], versioned keys | A typed home for LLM/NLI features (CLAUDE.md 2.1 rule 11), e.g. `describes_source_paper`. | `rationale` holds `key=value` pairs |
 | P-8 | EvidenceRecord | `restatement` | str or null | The restatement of an IMPLICIT gap is separate from a rationale. | `rationale` (IMPLICIT gaps only) |
 | P-9 | Chunk | `parser_version` | str | Versioned parses (D-096): a chunk's offsets index the canonical text of one parser version. | internal column `chunks.parser_version` (not in the contract) |
+| P-10 | ClaimAssessment | `anticipation` value `UNDETERMINED` | enum value | E6 abstains when evidence or coverage is inadequate (D-163); NONE_FOUND_IN_SCOPE should mean an adequate search found nothing. | internal E6 detail table holds UNDETERMINED; the contract record holds NONE_FOUND_IN_SCOPE with `search_scope` starting "UNDETERMINED:" |
 
 Notes
 

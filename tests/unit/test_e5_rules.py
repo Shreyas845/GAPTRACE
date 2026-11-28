@@ -6,6 +6,7 @@ from typing import Any
 
 from core.config.e5 import E5Thresholds
 from engines.e5_verify.rules import (
+    RULES_VERSION,
     CoverageRecord,
     EvidenceFeatures,
     b1_status,
@@ -13,6 +14,7 @@ from engines.e5_verify.rules import (
     coverage_adequacy,
     effective_strength,
     gap_status,
+    is_caption,
     majority,
     needs_second_opinion,
     only_coverage_blocked,
@@ -220,3 +222,41 @@ def test_no_second_opinion_reason_when_none_was_due() -> None:
     s, reasons = state([replace(STRONG, entailment=0.3, second_opinion=None)])
     assert s == "UNDETERMINED" and reasons[0] == "entailment_below_partly"
     assert "second_opinion_missing" not in reasons
+
+
+# --- e5-rules-3 (Addendum 6 Part 0) -------------------------------------------------------
+
+DEITSP_CAPTION = ("Table 1: Performance of DEITSP with comparisons with benchmarking methods on "
+                  "TSP20, TSP50 and TSP100.")
+
+
+def test_rules_version_is_bumped_for_phase_5_part_0() -> None:
+    assert RULES_VERSION == "e5-rules-3"
+
+
+def test_caption_quotes_are_detected() -> None:
+    assert is_caption(DEITSP_CAPTION)
+    for text in ("Figure 3. Accuracy over steps.", "Fig. 2: Ablation", "TABLE II: Results",
+                 "  Tab. 4 - Runtime"):
+        assert is_caption(text), text
+    for text in ("We report results in Table 1 on TSP100.", "Tables are useful.",
+                 "Figures of merit improve by 3%."):
+        assert not is_caption(text), text
+
+
+def test_a_caption_quote_cannot_give_demonstrated() -> None:
+    """0.3, with the SY-G09 DEITSP caption: capped at CLAIMED, so at most PARTLY_MET."""
+    caption = replace(STRONG, caption=True)
+    assert effective_strength(caption) == "CLAIMED"
+    s, reasons = state([caption])
+    assert s == "PARTLY_MET" and "strength_claimed_caption" in reasons
+
+
+def test_a_second_opinion_of_none_never_allows_met_or_partly_met() -> None:
+    """0.4: 'none' blocks MET and PARTLY_MET even when every other gate passes."""
+    for change in ({}, {"caption": True}, {"entailment": 0.6}):
+        s, reasons = state([replace(STRONG, second_opinion="none", **change)])
+        assert s == "UNDETERMINED" and "second_opinion_disagreement" in reasons, change
+    # a 'none' on one passage does not cancel a 'full' on another passage
+    other = replace(STRONG, chunk_id="C-9", evidence_id="E-9", second_opinion="none")
+    assert state([STRONG, other])[0] == "MET"

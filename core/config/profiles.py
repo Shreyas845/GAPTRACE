@@ -5,6 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict
 
 from core.config.e5 import E5Thresholds
+from core.config.e6 import E6Thresholds, E7Settings
 
 ProfileName = Literal["fast", "full"]
 
@@ -37,6 +38,8 @@ class DepthProfile(BaseModel):
     pool_search_limit: int
     pool_citer_search_limit: int
     e5: E5Thresholds = E5Thresholds()
+    e6: E6Thresholds = E6Thresholds()
+    e7: E7Settings = E7Settings()
 
 
 _EXTRA_CALL_PRIORITY = (

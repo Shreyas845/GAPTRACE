@@ -48,6 +48,12 @@ class RunState(TypedDict, total=False):
     verdicts: list[GapVerdict]
     landscape: dict[str, Any]
     claim_assessments: list[ClaimAssessment]
+    e6_evidence: dict[str, EvidenceRecord]
+    e6_details: list[dict[str, Any]]
+    e6_stats: dict[str, Any]
+    e7_details: list[dict[str, Any]]
+    e7_stats: dict[str, Any]
+    measurements: dict[str, Any]
     feasibility: list[FeasibilityProfile]
     report: Report
     export_allowed: bool

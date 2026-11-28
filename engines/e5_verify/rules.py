@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -20,7 +21,7 @@ from typing import Any
 
 from core.config.e5 import E5Thresholds
 
-RULES_VERSION = "e5-rules-2"  # e5-rules-1 + reason codes only where due
+RULES_VERSION = "e5-rules-3"  # rules-2 + caption cap, quote-premise NLI (Addendum 6 Part 0)
 STRENGTH_ORDER = {"DEMONSTRATED": 3, "CLAIMED": 2, "PROPOSED": 1}
 COVERAGE_PREFIX = "coverage_"
 
@@ -45,6 +46,8 @@ class EvidenceFeatures:
     cites_source: bool             # a feature only, never a status
     second_opinion: str | None     # "full" / "partial" / "none"; None when not asked
     samples_agree: bool = True     # full profile: a majority among the samples exists
+    caption: bool = False          # the quote (or its sentence) is a table or figure caption
+    premise: str = "chunk"         # NLI premise: "quote" (in its sentence) or "chunk"
 
 
 @dataclass(frozen=True)
@@ -85,9 +88,19 @@ def thresholds_hash(t: E5Thresholds) -> str:
     return hashlib.sha256(json.dumps(t.model_dump(), sort_keys=True).encode()).hexdigest()
 
 
+_CAPTION = re.compile(r"^\s*(?:table|tab\.|figure|fig\.)\s*(?:\d+|[ivxlc]+)\s*[:.\-–—]",
+                      re.IGNORECASE)
+
+
+def is_caption(text: str) -> bool:
+    """A table or figure caption ("Table 1: ...", "Fig. 2. ..."). Deterministic feature."""
+    return bool(_CAPTION.match(text))
+
+
 def effective_strength(f: EvidenceFeatures) -> str | None:
-    """V2: abstract-only evidence is capped at CLAIMED."""
-    if f.strength == "DEMONSTRATED" and f.abstract_only:
+    """V2: abstract-only evidence is capped at CLAIMED; so is a caption (Addendum 6 0.3): a
+    caption names what a table shows, not the result itself."""
+    if f.strength == "DEMONSTRATED" and (f.abstract_only or f.caption):
         return "CLAIMED"
     return f.strength
 
@@ -214,7 +227,8 @@ def _met_blockers(f: EvidenceFeatures, t: E5Thresholds, use_nli: bool,
     strength = effective_strength(f)
     if strength != "DEMONSTRATED":
         out.append(f"strength_{(strength or 'none').lower()}"
-                   + ("_abstract_only" if f.abstract_only else ""))
+                   + ("_abstract_only" if f.abstract_only else "")
+                   + ("_caption" if f.caption and f.strength == "DEMONSTRATED" else ""))
     if not f.scope_match:
         out.append("scope_mismatch")
     if use_nli and f.entailment < t.met_entailment:

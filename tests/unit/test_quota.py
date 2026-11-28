@@ -4,18 +4,41 @@ from core.llm.quota import QuotaScheduler
 from tests.fakes.openai_server import FakeClock
 
 
-def test_rotates_to_next_key_when_request_budget_is_spent() -> None:
+def test_keys_rotate_round_robin_and_a_spent_key_is_skipped() -> None:
+    """Addendum 6 0.6: calls rotate across a provider's keys; a key whose daily request
+    budget is spent is skipped until the day changes."""
     clock = FakeClock()
     sched = QuotaScheduler(clock=clock)
     sched.register("groq", ["key-a", "key-b"], daily_requests=2, daily_tokens=None)
+    order = []
+    for _ in range(4):
+        slot = sched.acquire("groq")
+        assert slot is not None
+        sched.record(slot, tokens=5)
+        order.append(slot.index)
+    assert order == [0, 1, 0, 1]
+    assert sched.acquire("groq") is None  # both budgets spent
+    clock.advance(days=1)
+    assert sched.acquire("groq") is not None
+
+
+def test_a_cooling_key_is_skipped_until_its_cooldown_ends() -> None:
+    now = [0.0]
+    sched = QuotaScheduler(clock=FakeClock(), monotonic=lambda: now[0])
+    sched.register("groq", ["key-a", "key-b"], daily_requests=None, daily_tokens=None)
     first = sched.acquire("groq")
     assert first is not None and first.index == 0
-    sched.record(first, tokens=5)
+    sched.cool(first, 60.0)
+    assert [sched.acquire("groq").index for _ in range(3)] == [1, 1, 1]  # type: ignore[union-attr]
     second = sched.acquire("groq")
-    assert second is not None and second.index == 0
-    sched.record(second, tokens=5)
-    third = sched.acquire("groq")
-    assert third is not None and third.index == 1
+    assert second is not None
+    sched.cool(second, 30.0)
+    assert sched.acquire("groq") is None
+    assert sched.cooling_wait("groq") == 30.0
+    now[0] = 31.0
+    assert sched.acquire("groq").index == 1  # type: ignore[union-attr]
+    sched.end_cooling("groq")
+    assert {sched.acquire("groq").index for _ in range(2)} == {0, 1}  # type: ignore[union-attr]
 
 
 def test_token_budget_retires_key() -> None:

@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GapTrace</title>
+<style>
+  :root { --bg:#fafaf9; --fg:#1c1917; --muted:#57534e; --line:#e7e5e4; --card:#ffffff;
+          --accent:#1d4ed8; --ok:#15803d; --warn:#b45309; --bad:#b91c1c; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#1c1917; --fg:#f5f5f4; --muted:#a8a29e; --line:#44403c; --card:#292524;
+            --accent:#93c5fd; --ok:#86efac; --warn:#fcd34d; --bad:#fca5a5; } }
+  body { margin:0; background:var(--bg); color:var(--fg);
+         font:15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width:980px; margin:0 auto; padding:16px; }
+  h1 { font-size:22px; margin:8px 0 2px; } h2 { font-size:18px; margin:24px 0 8px; }
+  h3 { font-size:15px; margin:14px 0 6px; }
+  .sub { color:var(--muted); margin:0 0 16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px;
+          padding:14px; margin:10px 0; }
+  label { display:block; font-size:13px; color:var(--muted); margin:8px 0 3px; }
+  input, select, textarea { width:100%; box-sizing:border-box; padding:7px; font:inherit;
+          background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:6px; }
+  textarea { min-height:90px; }
+  .row { display:grid; grid-template-columns:repeat(auto-fit, minmax(170px, 1fr)); gap:10px; }
+  button { font:inherit; padding:8px 14px; border-radius:6px; border:1px solid var(--accent);
+           background:var(--accent); color:var(--bg); cursor:pointer; margin-top:12px; }
+  button.secondary { background:transparent; color:var(--accent); }
+  button:disabled { opacity:.5; cursor:default; }
+  .steps { display:flex; flex-wrap:wrap; gap:6px; margin:8px 0; padding:0; list-style:none; }
+  .steps li { font-size:12px; padding:3px 8px; border-radius:12px; border:1px solid var(--line);
+              color:var(--muted); }
+  .steps li.done { border-color:var(--ok); color:var(--ok); }
+  .steps li.now { border-color:var(--accent); color:var(--accent); font-weight:600; }
+  .log { font:12px/1.4 ui-monospace, Consolas, monospace; white-space:pre-wrap;
+         max-height:160px; overflow:auto; color:var(--muted); }
+  .badge { display:inline-block; font-size:12px; font-weight:600; padding:1px 8px;
+           border-radius:10px; border:1px solid currentColor; }
+  .OPEN, .FACT, .MET, .SUPPORTED_BY_FACTS { color:var(--ok); }
+  .PARTIALLY_ADDRESSED, .PARTLY_MET, .PARTIALLY_ANTICIPATED, .CONCLUSION { color:var(--warn); }
+  .CLOSED, .ANTICIPATED { color:var(--bad); }
+  .UNDETERMINED, .UNMET, .NONE_FOUND_IN_SCOPE, .HYPOTHESIS, .HYPOTHESIS_ONLY,
+  .NOT_ASSESSED, .INCOMPLETE { color:var(--muted); }
+  blockquote { margin:6px 0; padding:6px 10px; border-left:3px solid var(--line); }
+  .src { font-size:12px; color:var(--muted); }
+  .muted { color:var(--muted); font-size:13px; }
+  .err { color:var(--bad); }
+</style>
+</head>
+<body>
+<main>
+  <h1>GapTrace</h1>
+  <p class="sub">Runs on this laptop only. Statuses and labels come from deterministic rules;
+    language models only supply features.</p>
+
+  <section class="card" id="form">
+    <div class="row">
+      <div><label for="idea_id">Dev idea</label>
+        <select id="idea_id"><option value="">(type an idea below)</option></select></div>
+      <div><label for="as_of">As of</label><input id="as_of" type="date"></div>
+      <div><label for="snapshot">Snapshot</label><input id="snapshot"></div>
+      <div><label for="mode">Mode</label>
+        <select id="mode">
+          <option value="offline">offline (cached results only)</option>
+          <option value="real">real (calls providers)</option>
+          <option value="mock">mock (fixtures, not exportable)</option>
+        </select></div>
+    </div>
+    <label for="idea_text">Or your own idea (sent only to Groq or a local model)</label>
+    <textarea id="idea_text" placeholder="3 to 5 sentences"></textarea>
+    <button id="submit">Run</button>
+    <p class="err" id="form_error"></p>
+  </section>
+
+  <section class="card" id="progress" hidden>
+    <div><b>Job</b> <span id="job_id"></span> &middot; <span id="job_status"></span>
+      &middot; <span id="job_step"></span></div>
+    <ul class="steps" id="steps"></ul>
+    <div class="muted" id="heartbeat"></div>
+    <div class="log" id="log"></div>
+  </section>
+
+  <section id="report" hidden>
+    <div class="card">
+      <div id="export_message"></div>
+      <button class="secondary" id="export_md">Export Markdown</button>
+      <button class="secondary" id="export_pdf">Export PDF</button>
+    </div>
+    <h2>Gap verdicts</h2><div id="gaps"></div>
+    <h2>Alignment</h2><div id="alignment"></div>
+    <h2>Feasibility (advisory, no overall score)</h2><div id="feasibility"></div>
+    <h2>Limits and unverified items</h2><div id="limits"></div>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag);
+  if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
+const badge = (v) => el("span", "badge " + (v || "INCOMPLETE"), v || "INCOMPLETE");
+let jobId = null, timer = null;
+
+async function init() {
+  const cfg = await (await fetch("/api/config")).json();
+  $("as_of").value = cfg.as_of || ""; $("snapshot").value = cfg.snapshot || "";
+  for (const id of cfg.idea_ids || []) $("idea_id").append(new Option(id, id));
+  if (cfg.mode) $("mode").value = cfg.mode;
+}
+
+$("submit").onclick = async () => {
+  $("form_error").textContent = "";
+  const ideaId = $("idea_id").value, text = $("idea_text").value.trim();
+  const body = { as_of: $("as_of").value, snapshot: $("snapshot").value || null,
+                 mode: $("mode").value, idea_id: ideaId || null,
+                 idea_text: ideaId ? null : (text || null) };
+  const res = await fetch("/api/runs", { method: "POST",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const data = await res.json();
+  if (!res.ok) { $("form_error").textContent = JSON.stringify(data.detail); return; }
+  jobId = data.job_id; $("report").hidden = true; $("progress").hidden = false;
+  $("submit").disabled = true; poll();
+};
+
+async function poll() {
+  const job = await (await fetch(`/api/runs/${jobId}`)).json();
+  $("job_id").textContent = job.job_id; $("job_status").textContent = job.status;
+  $("job_step").textContent = job.step_label || "";
+  const steps = $("steps"); steps.replaceChildren();
+  for (const s of job.steps) {
+    const li = el("li", job.steps_done.includes(s) ? "done" : (s === job.step ? "now" : ""), s);
+    steps.append(li);
+  }
+  const beat = job.heartbeat_at ? Math.round((Date.now() - Date.parse(job.heartbeat_at)) / 1000) : null;
+  $("heartbeat").textContent = `elapsed ${job.elapsed_s}s` +
+    (beat !== null ? ` · heartbeat ${beat}s ago` : "") + (job.error ? ` · ${job.error}` : "");
+  $("log").textContent = job.log.join("\n");
+  if (job.status === "queued" || job.status === "running") { timer = setTimeout(poll, 2000); return; }
+  $("submit").disabled = false;
+  if (job.status === "finished") showReport();
+}
+
+function quote(q) {
+  const b = el("blockquote"); b.append(el("div", "", "“" + q.quote + "”"));
+  b.append(el("div", "src", `${q.paper_title} (${q.paper_id}), chars ${q.char_start}-${q.char_end}` +
+    (q.quote_verified ? ", verified" : ", NOT VERIFIED") + (q.abstract_only ? ", abstract only" : "")));
+  return b;
+}
+
+async function showReport() {
+  const r = await (await fetch(`/api/runs/${jobId}/report`)).json();
+  const sec = Object.fromEntries(r.sections.map((s) => [s.title, s.items]));
+  $("report").hidden = false;
+  $("export_message").textContent = r.export_message;
+  $("export_md").disabled = $("export_pdf").disabled = !r.export_allowed;
+  const gaps = $("gaps"); gaps.replaceChildren();
+  for (const g of sec["Gap verdicts"] || []) {
+    const c = el("div", "card"); const h = el("h3"); h.append(badge(g.status), " ", g.statement);
+    c.append(h, el("div", "muted", g.summary));
+    if (g.source_paper) c.append(el("div", "src", `Source: ${g.source_paper.title}, t0 ${g.t0}`));
+    (g.source_quotes || []).forEach((q) => c.append(quote(q)));
+    for (const k of g.conditions || []) {
+      const d = el("div"); d.append(badge(k.state), " ", k.text);
+      d.append(el("div", "muted", (k.reason_codes || []).join(", ")));
+      (k.support || []).forEach((q) => d.append(quote(q))); c.append(d);
+    }
+    gaps.append(c);
+  }
+  const al = $("alignment"); al.replaceChildren();
+  for (const a of sec["Alignment"] || []) {
+    const c = el("div", "card"); const h = el("h3"); h.append(badge(a.anticipation), " ", a.claim);
+    c.append(h, el("div", "muted", a.summary));
+    (a.evidence || []).forEach((q) => c.append(quote(q)));
+    if (a.closest_work.length) c.append(el("div", "src", `Closest work (${a.closest_work_note}): ` +
+      a.closest_work.map((p) => p.title).join("; ")));
+    c.append(el("div", "src", a.search_scope || "")); al.append(c);
+  }
+  const fe = $("feasibility"); fe.replaceChildren();
+  for (const d of sec["Feasibility"] || []) {
+    const c = el("div", "card"); const h = el("h3"); h.append(badge(d.rating), " ", d.dimension);
+    c.append(h, el("div", "muted", d.rationale));
+    for (const it of d.items) {
+      const p = el("div"); p.append(badge(it.label === "HYPOTHESIS" ? "HYPOTHESIS" : it.label),
+        " ", it.text);
+      if (it.reason) p.append(el("span", "muted", ` (proposed as ${it.proposed_label}: ${it.reason})`));
+      if (it.source_quote) p.append(quote(it.source_quote));
+      if (it.measurement) p.append(el("div", "src",
+        `measured ${it.measurement.key} = ${it.measurement.value} ${it.measurement.unit || ""}`));
+      c.append(p);
+    }
+    fe.append(c);
+  }
+  const li = $("limits"); li.replaceChildren();
+  const ul = el("ul"); (sec["Limits and unverified items"] || []).forEach((x) => ul.append(el("li", "", x.text)));
+  li.append(ul);
+}
+$("export_md").onclick = () => { location.href = `/api/runs/${jobId}/export/md`; };
+$("export_pdf").onclick = () => { location.href = `/api/runs/${jobId}/export/pdf`; };
+init();
+</script>
+</body>
+</html>

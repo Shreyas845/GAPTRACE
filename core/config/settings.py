@@ -69,6 +69,11 @@ class Settings(BaseSettings):
     openrouter_api_key: SecretStr = Field(default=SecretStr(""),
                                           validation_alias="OPENROUTER_API_KEY")
 
+    # D-164: an optional local Ollama server for private calls only; off by default.
+    ollama_enabled: bool = False
+    ollama_base_url: str = "http://localhost:11434/v1"
+    ollama_model: str = "llama3.2:1b"
+
     groq_model: str = ""
     cerebras_model: str = ""
     google_ai_studio_model: str = ""
@@ -141,6 +146,14 @@ class Settings(BaseSettings):
             daily_requests=getattr(self, f"{name}_daily_requests"),
             daily_tokens=getattr(self, f"{name}_daily_tokens"),
         )
+
+    def ollama_config(self) -> ProviderConfig | None:
+        """The local Ollama provider when enabled (D-164). Ollama needs no key; the
+        placeholder only satisfies the OpenAI-compatible client and is not a secret."""
+        if not self.ollama_enabled:
+            return None
+        return ProviderConfig(name="ollama", base_url=self.ollama_base_url,
+                              model=self.ollama_model, keys=[SecretStr("ollama-local")])
 
     def all_secrets(self) -> list[str]:
         secrets = [k.get_secret_value() for n in PROVIDER_NAMES

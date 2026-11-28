@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, replace
 from datetime import date
 from typing import Any
 
@@ -21,11 +22,11 @@ from sqlalchemy.orm import Session
 
 from adapters.nli import NLIModel
 from adapters.reranker import Reranker
-from contracts import ClosureCondition, EvidenceRecord
+from contracts import ClosureCondition, EvidenceRecord, GapObject, PaperRecord
 from core.config import DepthProfile
 from core.db import repository
 from core.db.models import GapPoolRow, VerdictDetailRow
-from core.llm import LLMClient
+from core.llm import CallBudgetExhausted, LLMClient, NoProviderAvailable
 from core.provenance import utc_now
 from engines.common import EngineContext
 from engines.e2_corpus.build import BuildServices
@@ -91,13 +92,127 @@ def _default_cap(profile: str) -> int:
 
 def ensure_pool(svc: BuildServices, reranker: Reranker, prepared: PreparedGap,
                 frozen: list[ClosureCondition], as_of: date, size: int | None = None) -> str:
+    return ensure_gap_pool(svc, reranker, prepared.gap, prepared.source, prepared.t0, frozen,
+                           as_of, size)
+
+
+def ensure_gap_pool(svc: BuildServices, reranker: Reranker, gap: GapObject, source: PaperRecord,
+                    t0: date, frozen: Sequence[ClosureCondition], as_of: date,
+                    size: int | None = None) -> str:
+    """The stored pool of this gap and frozen set that serves `as_of`, else a new one (D6).
+    verify-gap and the workflow both come here, so an idea run reuses cached pools."""
     if size is None:
-        found = find_pool(svc.engine, prepared.gap.gap_id,
-                          [c.condition_id for c in frozen], as_of, svc.profile.name)
+        found = find_pool(svc.engine, gap.gap_id, [c.condition_id for c in frozen], as_of,
+                          svc.profile.name)
         if found:
             return found
-    return build_gap_pool(svc, reranker, PoolRequest(
-        prepared.gap, frozen, prepared.source, prepared.t0, as_of, size)).pool_id
+    return build_gap_pool(svc, reranker, PoolRequest(gap, list(frozen), source, t0, as_of,
+                                                     size)).pool_id
+
+
+@dataclass
+class PoolAssessment:
+    assessment: GapAssessment
+    pool_id: str
+    rounds: int
+    coverage_counts: dict[str, Any]
+    excluded: list[str]
+
+
+def pool_assess(svc: BuildServices, reranker: Reranker, nli: NLIModel, llm: LLMClient,
+                ctx: EngineContext, gap: GapObject, source: PaperRecord, t0: date,
+                frozen: Sequence[ClosureCondition], text_of: Any, *,
+                query_instruction: str = "") -> PoolAssessment:
+    """E5 on the gap's closure pool at ctx.as_of, widened at most twice when only coverage
+    blocks a decision (V8)."""
+    profile: DepthProfile = svc.profile
+    size: int | None = None
+    rounds = 0
+    while True:
+        pool_id = ensure_gap_pool(svc, reranker, gap, source, t0, frozen, ctx.as_of, size)
+        pp = pool_passages(svc.engine, svc.embedder, reranker, pool_id, ctx.as_of, frozen,
+                           source, profile.passages_per_condition,
+                           query_instruction=query_instruction)
+        coverage = CoverageRecord(
+            full_text_papers=pp.full_text_papers,
+            passages_per_condition={c: len(v) for c, v in pp.by_condition.items()},
+            sources_used=pp.sources_used, affecting_skips=pp.affecting_skips)
+        counts = {"full_text_papers": pp.full_text_papers,
+                  "papers_at_as_of": pp.papers_at_as_of,
+                  "passages_per_condition": coverage.passages_per_condition,
+                  "sources_used": pp.sources_used, "affecting_skips": pp.affecting_skips}
+        assessment = assess_gap(
+            ctx, gap, frozen, _passages(pp), coverage, source.title, text_of, llm, nli,
+            profile.e5, samples=3 if profile.name == "full" else 1,
+            second_opinion_for_all=profile.name == "full")
+        blocked = assessment.gap_result is not None and only_coverage_blocked(
+            [(c.state, c.reason_codes) for c in assessment.conditions])
+        if assessment.incomplete or not blocked or rounds >= MAX_EXTRA_ROUNDS:
+            return PoolAssessment(assessment, pool_id, rounds, counts,
+                                  pp.excluded_source_versions)
+        rounds += 1
+        size = profile.pool_size + WIDEN_STEP * rounds
+
+
+class PoolBuildFailed(RuntimeError):
+    """A gap pool could not be built (network, provider or date window): the gap is
+    reported incomplete, never given a verdict (V10)."""
+
+
+@dataclass
+class GraphPools:
+    """Gap pools for the workflow graph (Addendum 6 0.5): the same find-or-build and
+    widening as verify-gap, so a run reuses the pools verify-gap or prebuild-pools cached."""
+    svc: BuildServices
+    reranker: Reranker
+    query_instruction: str = ""
+    offline: bool = False  # B5: stored pools only; a missing pool leaves the gap incomplete
+
+    def papers(self, paper_ids: Iterable[str]) -> dict[str, PaperRecord]:
+        with Session(self.svc.engine) as session:
+            return {p.paper_id: p for p in repository.load_in(session, PaperRecord, "paper_id",
+                                                               paper_ids)}
+
+    def _require_stored(self, gap: GapObject, frozen: Sequence[ClosureCondition],
+                        as_of: date) -> None:
+        if self.offline and find_pool(self.svc.engine, gap.gap_id,
+                                      [c.condition_id for c in frozen], as_of,
+                                      self.svc.profile.name) is None:
+            raise PoolBuildFailed("offline mode: no stored pool for this gap; run "
+                                  "prebuild-pools first")
+
+    def source_t0(self, gap: GapObject, source: PaperRecord) -> date:
+        """The pool window starts after t0: the gap's own t0 (the source's available_date),
+        else the source's first version or publication date."""
+        t0 = gap.t0 or source.first_version_date or source.published_date
+        if t0 is None:
+            raise PoolBuildFailed(f"no date for source {source.paper_id}: pool window unknown")
+        return t0
+
+    def pool_id(self, ctx: EngineContext, gap: GapObject, source: PaperRecord,
+                frozen: Sequence[ClosureCondition]) -> str:
+        t0 = self.source_t0(gap, source)
+        self._require_stored(gap, frozen, ctx.as_of)
+        try:
+            return ensure_gap_pool(replace(self.svc, run_id=ctx.run_id), self.reranker, gap,
+                                   source, t0, frozen, ctx.as_of)
+        except Exception as exc:  # noqa: BLE001 - any build failure leaves the gap incomplete
+            raise PoolBuildFailed(f"{type(exc).__name__}: {exc}"[:300]) from exc
+
+    def assess(self, ctx: EngineContext, gap: GapObject, source: PaperRecord,
+               frozen: Sequence[ClosureCondition], llm: LLMClient,
+               nli: NLIModel) -> PoolAssessment:
+        svc = replace(self.svc, run_id=ctx.run_id)
+        t0 = self.source_t0(gap, source)
+        self._require_stored(gap, frozen, ctx.as_of)
+        try:
+            return pool_assess(svc, self.reranker, nli, llm, ctx, gap, source, t0, frozen,
+                               DbPaperText(svc.engine).canonical_text,
+                               query_instruction=self.query_instruction)
+        except (CallBudgetExhausted, NoProviderAvailable):
+            raise
+        except Exception as exc:  # noqa: BLE001 - pool build or passage failure
+            raise PoolBuildFailed(f"{type(exc).__name__}: {exc}"[:300]) from exc
 
 
 def _passages(pp: PoolPassages) -> dict[str, list[Passage]]:
@@ -109,7 +224,6 @@ def verify_prepared(svc: BuildServices, reranker: Reranker, nli: NLIModel, llm: 
                     prepared: PreparedGap, as_of: date, *, run_id: str,
                     query_instruction: str = "", is_mock: bool = False) -> VerifyOutcome:
     profile: DepthProfile = svc.profile
-    t = profile.e5
     texts = DbPaperText(svc.engine)
     ctx = EngineContext(run_id=run_id, as_of=as_of, is_mock=is_mock, profile=profile,
                         corpus_snapshot_id=prepared.snapshot_id)
@@ -126,33 +240,11 @@ def verify_prepared(svc: BuildServices, reranker: Reranker, nli: NLIModel, llm: 
         assessment = unassessable(prepared.gap, as_of, invalid_at_source=False,
                                   conditions_formed=False)
     else:
-        size: int | None = None
-        while True:
-            pool_id = ensure_pool(svc, reranker, prepared, frozen, as_of, size)
-            pp = pool_passages(svc.engine, svc.embedder, reranker, pool_id, as_of, frozen,
-                               prepared.source, profile.passages_per_condition,
-                               query_instruction=query_instruction)
-            excluded = pp.excluded_source_versions
-            coverage = CoverageRecord(
-                full_text_papers=pp.full_text_papers,
-                passages_per_condition={c: len(v) for c, v in pp.by_condition.items()},
-                sources_used=pp.sources_used, affecting_skips=pp.affecting_skips)
-            coverage_counts = {"full_text_papers": pp.full_text_papers,
-                               "papers_at_as_of": pp.papers_at_as_of,
-                               "passages_per_condition": coverage.passages_per_condition,
-                               "sources_used": pp.sources_used,
-                               "affecting_skips": pp.affecting_skips}
-            assessment = assess_gap(
-                ctx, prepared.gap, frozen, _passages(pp), coverage, prepared.source.title,
-                texts.canonical_text, llm, nli, t,
-                samples=3 if profile.name == "full" else 1,
-                second_opinion_for_all=profile.name == "full")
-            blocked = assessment.gap_result is not None and only_coverage_blocked(
-                [(c.state, c.reason_codes) for c in assessment.conditions])
-            if assessment.incomplete or not blocked or rounds >= MAX_EXTRA_ROUNDS:
-                break
-            rounds += 1
-            size = profile.pool_size + WIDEN_STEP * rounds
+        pa = pool_assess(svc, reranker, nli, llm, ctx, prepared.gap, prepared.source,
+                         prepared.t0, frozen, texts.canonical_text,
+                         query_instruction=query_instruction)
+        assessment, pool_id, rounds = pa.assessment, pa.pool_id, pa.rounds
+        coverage_counts, excluded = pa.coverage_counts, pa.excluded
     details = _details(prepared, as_of, assessment, frozen, condition_set, pool_id, rounds,
                        coverage_counts, excluded, profile, llm, nli, reranker, svc)
     detail_id = "VD-" + hashlib.sha256(json.dumps(

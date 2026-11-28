@@ -191,7 +191,8 @@ uv run gaptrace eval-e4 --llm real
 uv run gaptrace eval-e1 --llm real
 ```
 
-A run with the real LLM needs a snapshot (E6-E8 are still stubs, so export stays refused):
+A run with the real LLM needs a snapshot; it verifies each gap on its cached gap pool and writes
+`report.md` and `report.pdf` to the run folder when every export check passes:
 
 ```powershell
 uv run gaptrace run --idea-file tests/fixtures/idea_rag.txt --as-of 2026-12-01 --snapshot S-e14238c228f2ad55 --llm real
@@ -263,3 +264,44 @@ counts (gold is read only here; stored verdicts are reused, so the command resum
 ```powershell
 uv run gaptrace eval-e5 --llm real --max-calls 600
 ```
+
+### Alignment, feasibility, report, API and demo (Phase 5)
+
+Build and cache the gap pools a run of an idea needs (E1 to E5 forming, then each pool):
+
+```powershell
+uv run gaptrace prebuild-pools --idea-id TH-I06 --as-of 2026-12-01 --snapshot S-b52ec2bcfe23c873
+```
+
+Cache everything for a demo (one real run, then an offline replay that must reproduce it):
+
+```powershell
+uv run gaptrace prebuild --idea-id TH-I06 --as-of 2026-12-01 --snapshot S-b52ec2bcfe23c873
+```
+
+Replay a prebuilt idea with no network (LLM cache and stored pools only):
+
+```powershell
+uv run gaptrace run --idea-id TH-I06 --as-of 2026-12-01 --snapshot S-b52ec2bcfe23c873 --llm real --offline
+```
+
+Start the local API and web UI at http://127.0.0.1:8765/ (laptop only):
+
+```powershell
+uv run gaptrace serve --snapshot S-b52ec2bcfe23c873
+```
+
+Evaluate E6 on the dev ideas that name an anticipating paper or a target gap row (gold is
+read only here):
+
+```powershell
+uv run gaptrace eval-e6 --snapshot S-b52ec2bcfe23c873 --llm real
+```
+
+A local Ollama model can serve private calls (idea text) after Groq; it is off by default.
+To turn it on for the current session:
+
+```powershell
+$env:GAPTRACE_OLLAMA_ENABLED = "true"
+```
+

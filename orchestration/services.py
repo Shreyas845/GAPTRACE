@@ -2,17 +2,21 @@
 
 import sys
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 
-from adapters.embedder import SentenceTransformerEmbedder
+from sqlalchemy import Engine
+
+from adapters.embedder import Embedder, SentenceTransformerEmbedder
 from adapters.http_client import CachedHttp
 from adapters.reranker import CrossEncoderReranker
 from adapters.scholarly.crossref import CrossrefClient
 from adapters.scholarly.openalex import OpenAlexClient
 from adapters.scholarly.semantic_scholar import SemanticScholarClient
-from core.config import PROVIDER_NAMES, Settings
+from core.config import PROVIDER_NAMES, DepthProfile, Settings
 from core.llm import LLMCache, LLMClient, QuotaScheduler, UsageLog
 from core.llm.pinning import check_pinned_models
+from engines.e2_corpus.build import BuildServices
 
 _HTTP_CLIENTS: list[CachedHttp] = []
 
@@ -60,14 +64,16 @@ _PINS_CHECKED: set[tuple[str, str]] = set()
 
 
 def make_llm(settings: Settings, *, max_calls: int | None, command: str,
-             check_models: bool = True) -> LLMClient:
+             check_models: bool = True, offline: bool = False) -> LLMClient:
     """The real client: every provider in .env, a disk cache, the quota state file and the
     shared usage ledger. Providers without a key or model are skipped and recorded. Unless
     `check_models` is off, every pinned model is first checked against the provider's model
     list (D-158) and a retired pin stops the command with PinnedModelMissing."""
     configs = [settings.provider_config(n) for n in PROVIDER_NAMES]
+    if (local := settings.ollama_config()) is not None:  # D-164, private calls only
+        configs.append(local)
     pins = {(c.name, c.model) for c in configs if c.keys and c.model}
-    if check_models and not pins <= _PINS_CHECKED:
+    if check_models and not offline and not pins <= _PINS_CHECKED:
         for note in check_pinned_models(configs):
             print(f"Note: {note}", file=sys.stderr)
         _PINS_CHECKED.update(pins)
@@ -75,7 +81,8 @@ def make_llm(settings: Settings, *, max_calls: int | None, command: str,
                      cache=LLMCache(settings.cache_dir),
                      scheduler=QuotaScheduler(state_path=settings.cache_dir / "llm" / "quota.json"),
                      usage=UsageLog(ledger_path=usage_ledger(settings), command=command),
-                     timeout=settings.llm_timeout_seconds, max_calls=max_calls)
+                     timeout=settings.llm_timeout_seconds, max_calls=max_calls,
+                     offline=offline)
 
 
 def usage_ledger(settings: Settings) -> Path:
@@ -89,3 +96,21 @@ def make_embedder(settings: Settings) -> SentenceTransformerEmbedder:
 
 def make_reranker(settings: Settings) -> CrossEncoderReranker:
     return CrossEncoderReranker(settings.reranker_model)
+
+
+def make_build_services(settings: Settings, profile: DepthProfile, *, run_id: str,
+                        echo: Callable[[str], None], engine: Engine | None = None,
+                        embedder: Embedder | None = None) -> BuildServices:
+    """Corpus and pool services (scholarly clients, cached HTTP, arXiv, embedder)."""
+    from datetime import date
+
+    from adapters.scholarly.arxiv import ArxivClient
+    from core.db import make_engine
+
+    http = make_http(settings)
+    openalex, s2, crossref = make_scholarly_clients(settings, http)
+    return BuildServices(settings=settings, profile=profile,
+                         engine=engine or make_engine(settings.database_url),
+                         openalex=openalex, s2=s2, crossref=crossref, http=http,
+                         embedder=embedder or make_embedder(settings), echo=echo,
+                         today=date.today(), run_id=run_id, arxiv=ArxivClient(http))
