@@ -61,7 +61,8 @@ def test_a_mock_job_runs_every_step_and_its_export_is_refused(tmp_path: Path) ->
     assert job["status"] == "finished", job["error"]
     assert job["steps_done"][0] == "e1_idea" and job["steps_done"][-1] == "e8_report"
     assert job["heartbeat_at"] is not None
-    assert (tmp_path / "jobs" / f"{job['job_id']}.heartbeat.log").exists()
+    beats = (tmp_path / "jobs" / f"{job['job_id']}.heartbeat.log").read_text(encoding="utf-8")
+    assert " finished " in beats.splitlines()[-1]
     assert MARKER not in json.dumps(job)  # B6: the idea text is not echoed by the job view
     listed = c.get("/api/runs").json()
     assert MARKER not in json.dumps(listed) and listed[0]["job_id"] == job["job_id"]

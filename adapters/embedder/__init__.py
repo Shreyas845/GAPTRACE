@@ -3,6 +3,7 @@
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
+from adapters.gpu_gate import gpu_section
 from adapters.torch_device import load_sentence_transformer, select_device
 
 
@@ -38,9 +39,10 @@ class SentenceTransformerEmbedder:
         if self._model is None:
             self.device = self._device_selector()
             self._model = self._loader(self.model_id, self.device)
-        vectors = [[float(x) for x in row] for row in
-                   self._model.encode(list(texts), normalize_embeddings=True,
-                                      batch_size=self.batch_size, show_progress_bar=False)]
+        with gpu_section(self.device or "cpu", "embed"):
+            raw = self._model.encode(list(texts), normalize_embeddings=True,
+                                     batch_size=self.batch_size, show_progress_bar=False)
+        vectors = [[float(x) for x in row] for row in raw]
         if vectors and len(vectors[0]) != self.dim:
             raise ValueError(f"{self.model_id} returned dimension {len(vectors[0])}, "
                              f"config expects {self.dim}")

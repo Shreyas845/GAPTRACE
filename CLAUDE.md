@@ -295,8 +295,13 @@ Evaluate E6 on the dev ideas that name an anticipating paper or a target gap row
 read only here):
 
 ```powershell
-uv run gaptrace eval-e6 --snapshot S-b52ec2bcfe23c873 --llm real
+uv run gaptrace eval-e6 --llm real --no-pools --reuse TH-I06=R-01M8HTYAQNP9PV9YT6MM5QBASB
 ```
+
+Each idea uses its domain's latest snapshot unless `--snapshot` names one. `--no-pools` skips
+closure-pool building (the E6 metrics do not use gap statuses), and `--reuse IDEA=RUN_ID`
+scores an earlier run folder. GPU calls from every process take turns on `.cache/gpu.lock`
+(D-182).
 
 A local Ollama model can serve private calls (idea text) after Groq; it is off by default.
 To turn it on for the current session:

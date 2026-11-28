@@ -5,6 +5,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from adapters.gpu_gate import gpu_section
 from adapters.torch_device import load_cross_encoder, select_device
 
 # Label order published for the cross-encoder/nli-deberta-v3-* models, used only when the
@@ -43,6 +44,7 @@ class CrossEncoderNLI:
         self._loader = loader
         self._device_selector = device_selector
         self._model: Any = None
+        self.device = "cpu"
         self._labels: tuple[str, ...] = DEFAULT_LABELS
 
     @property
@@ -51,7 +53,8 @@ class CrossEncoderNLI:
 
     def _ensure_loaded(self) -> Any:
         if self._model is None:
-            self._model = self._loader(self.model_id, self._device_selector())
+            self.device = self._device_selector()
+            self._model = self._loader(self.model_id, self.device)
             id2label = getattr(getattr(self._model, "config", None), "id2label", None) or {}
             names = tuple(str(id2label[i]).lower() for i in sorted(id2label))
             if sorted(names) == sorted(DEFAULT_LABELS):
@@ -61,7 +64,9 @@ class CrossEncoderNLI:
     def predict(self, pairs: Sequence[tuple[str, str]]) -> list[NLIScores]:
         if not pairs:
             return []
-        outputs = self._ensure_loaded().predict(list(pairs))
+        model = self._ensure_loaded()
+        with gpu_section(self.device, "nli"):
+            outputs = model.predict(list(pairs))
         results = []
         for row in outputs:
             probs = dict(zip(self._labels, softmax([float(x) for x in row]), strict=True))

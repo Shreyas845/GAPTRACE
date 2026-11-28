@@ -45,3 +45,15 @@ def test_metrics_count_completed_ideas_and_failures_apart() -> None:
     assert m["known_paper_in_snapshot"] == (1, 2)
     assert m["gap_link"] == (1, 1) and m["false_anticipation"] == (0, 1)
     assert m["incomplete_runs"] == (1, 4) and m["human_verified_ideas"] == (1, 4)
+
+
+def test_an_e6_extraction_failure_makes_the_idea_incomplete_not_a_miss() -> None:
+    res = E6IdeaResult("TH-I04", "ANTICIPATED", known_paper="arxiv:2305.14314")
+    details: list[dict[str, Any]] = [
+        {"engine": "e6_align", "claim_id": "c1", "label": "UNDETERMINED",
+         "failure": "NoProviderAvailable: all keys retired", "anticipating_paper_ids": [],
+         "alignment": {"label": "NONE_FOUND", "gap_ids": []}}]
+    fill_from_run(res, "R-1", [], details)
+    assert res.failure and "E6 extraction failed" in res.failure
+    m = e6_metrics([res])
+    assert m["anticipation_recall"] == (0, 0) and m["incomplete_runs"] == (1, 1)

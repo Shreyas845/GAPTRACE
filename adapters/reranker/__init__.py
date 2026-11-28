@@ -3,6 +3,7 @@
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
+from adapters.gpu_gate import gpu_section
 from adapters.torch_device import load_cross_encoder, select_device
 
 
@@ -23,6 +24,7 @@ class CrossEncoderReranker:
         self._loader = loader
         self._device_selector = device_selector
         self._model: Any = None
+        self.device = "cpu"
 
     @property
     def loaded(self) -> bool:
@@ -32,8 +34,11 @@ class CrossEncoderReranker:
         if not passages:
             return []
         if self._model is None:
-            self._model = self._loader(self.model_id, self._device_selector())
-        return [float(s) for s in self._model.predict([(query, p) for p in passages])]
+            self.device = self._device_selector()
+            self._model = self._loader(self.model_id, self.device)
+        with gpu_section(self.device, "rerank"):
+            scores = self._model.predict([(query, p) for p in passages])
+        return [float(s) for s in scores]
 
 
 __all__ = ["CrossEncoderReranker", "Reranker"]

@@ -203,3 +203,27 @@ def test_offline_answers_from_the_cache_and_records_each_miss(tmp_path: Path) ->
     assert len(server.requests) == 1  # the replay never reached the server
     misses = [u for u in usage.records if u.get("failed") == "offline_cache_miss"]
     assert len(misses) == 1
+
+
+def test_a_json_validate_failed_400_is_retried_once_and_only_its_code_is_kept(
+        tmp_path: Path) -> None:
+    bad = (400, {"error": {"message": "Failed to generate JSON", "type": "invalid_request_error",
+                           "code": "json_validate_failed",
+                           "failed_generation": "{\"answer\": \"PRIVATE IDEA TEXT"}})
+    replies = iter([bad, (200, chat_response(VALID))])
+    with FakeOpenAIServer(lambda key, body: next(replies)) as server:
+        client = make_client(tmp_path, [provider("a", server.base_url, ["k1"])])
+        result = client.structured(MESSAGES, Answer, schema_version="s1")
+    assert result.value.answer == "ok" and len(server.requests) == 2
+    retry = server.requests[1].body["messages"][-1]["content"]
+    assert "not valid JSON" in retry and "PRIVATE IDEA TEXT" not in retry
+
+
+def test_other_400s_name_their_code_without_the_body(tmp_path: Path) -> None:
+    bad = (400, {"error": {"message": "secret-ish detail", "code": "model_decommissioned"}})
+    with FakeOpenAIServer(lambda key, body: bad) as server:
+        client = make_client(tmp_path, [provider("a", server.base_url, ["k1"])])
+        with pytest.raises(NoProviderAvailable) as exc:
+            client.structured(MESSAGES, Answer, schema_version="s1")
+    assert "HTTP 400 model_decommissioned" in str(exc.value)
+    assert "secret-ish" not in str(exc.value) and len(server.requests) == 1

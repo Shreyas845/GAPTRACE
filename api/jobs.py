@@ -131,6 +131,8 @@ class JobManager:
             with path.open("a", encoding="utf-8") as fh:
                 fh.write(f"{job.heartbeat_at.isoformat()} {job.status} step={job.step}\n")
             stop.wait(self.heartbeat_s)
+        with path.open("a", encoding="utf-8") as fh:  # the final status ends the log
+            fh.write(f"{_now().isoformat()} {job.status} step={job.step}\n")
 
     def _run(self, job: Job) -> None:
         req = job.request

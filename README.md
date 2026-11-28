@@ -31,6 +31,8 @@ work by plan section 1.
 | E8 templated report, citation and wording checks, Markdown and PDF export | [implemented] | Phase 5 |
 | FastAPI backend, background jobs with heartbeat and timeout, local web UI (plain HTML and JS) | [implemented] | Phase 5 (D-161, D-162) |
 | `prebuild` and offline replay for the demo | [implemented] | Phase 5 |
+| One GPU user at a time across processes (`.cache/gpu.lock`) | [implemented] | Phase 5 (D-182) |
+| E6 NLI gate and second opinion (`e6-rules-2`) | [planned] | Proposed in `docs/PROPOSAL_E6_RULES_2.md`, not applied |
 | `eval-e6` on the dev ideas | [implemented] | Phase 5 |
 | E6 contestedness | [planned] | Not built in Phase 5 |
 | React UI and SSE progress | [planned] | Replaced for now by a plain page that polls (D-162) |
@@ -105,6 +107,32 @@ Each run writes `runs/RUN_ID/` with:
 - the contract records;
 - `details.json`;
 - `report.md` and `report.pdf`, when export is allowed.
+
+## Back up the demo cache
+
+The offline demo needs four things. Sizes were measured on 2026-11-29.
+
+| What | Where | Size | Why |
+| --- | --- | --- | --- |
+| Postgres database `gaptrace_p2` | Docker volume `gaptrace_gaptrace_pgdata` | about 0.7 GB | Papers, chunks, gap pools, frozen conditions, verdicts and runs |
+| LLM answer cache | `.cache/llm/` | about 2 MB | Every cached answer; the offline replay reads only this |
+| HTTP cache | `.cache/http/` | about 0.5 GB | Fetched metadata and PDFs; needed only to rebuild pools |
+| Model weights | `%USERPROFILE%\.cache\huggingface\` | about 1.1 GB | Embedder, reranker and NLI cross-encoder, loaded with no network |
+
+Also keep `data/snapshots/` (BM25 indexes, small) and `.env` (keys and model pins; store it
+privately). `runs/` holds the run folders and reports; it is optional for the replay.
+
+Dump the database to a file with the container running. The dump is written inside the
+container and then copied out, because a PowerShell `>` redirect would re-encode the binary
+dump:
+
+```powershell
+docker exec gaptrace-db-1 sh -c 'pg_dump -U "$POSTGRES_USER" -Fc -f /tmp/gaptrace_p2.dump gaptrace_p2'
+```
+
+```powershell
+docker cp gaptrace-db-1:/tmp/gaptrace_p2.dump gaptrace_p2.dump
+```
 
 ## Privacy
 

@@ -110,6 +110,19 @@ def _with_schema_instruction(messages: Sequence[Message],
     return [{"role": "system", "content": instruction}, *messages]
 
 
+class _InvalidJson(Exception):
+    """The provider rejected its own output as invalid JSON (HTTP 400 json_validate_failed)."""
+
+
+def _error_code(response: httpx.Response) -> str | None:
+    try:
+        error = response.json().get("error")
+    except ValueError:
+        return None
+    code = error.get("code") if isinstance(error, dict) else None
+    return code if isinstance(code, str) and code.replace("_", "").isalnum() else None
+
+
 class _RateLimited(Exception):
     """kind: "too_large" (the prompt exceeds a per-minute token limit by itself),
     "minute" (a per-minute limit), "daily" (a per-day limit) or "unknown"."""
@@ -308,7 +321,21 @@ class LLMClient:
         conversation = list(messages)
         total_tokens = 0
         for attempt in range(2):
-            content, tokens = self._post(config, slot, conversation, temperature, max_tokens)
+            try:
+                content, tokens = self._post(config, slot, conversation, temperature,
+                                             max_tokens)
+            except _InvalidJson:
+                # The provider refused output that was not valid JSON (often cut off at
+                # max_tokens): ask once for a shorter, complete object (D-181).
+                log_event(logger, "llm_validation_failed", provider=config.name,
+                          model=config.model, attempt=attempt + 1, errors="json_validate_failed")
+                if attempt == 1:
+                    break
+                conversation = [*messages, {
+                    "role": "user", "content": "Your previous output was not valid JSON (it may "
+                    "have been cut off). Return a shorter, complete JSON object: fewer or "
+                    "shorter items, no other text."}]
+                continue
             total_tokens += tokens
             try:
                 return schema.model_validate_json(content), content, total_tokens
@@ -345,7 +372,10 @@ class LLMClient:
             raise _RateLimited(_retry_after(response), kind, message)
         if response.status_code >= 400:
             self.scheduler.record(slot, tokens=0)
-            raise _ProviderFailed(f"HTTP {response.status_code}")
+            code = _error_code(response)  # only the code: the body may echo the prompt
+            if code == "json_validate_failed":
+                raise _InvalidJson(code)
+            raise _ProviderFailed(f"HTTP {response.status_code}" + (f" {code}" if code else ""))
         data = response.json()
         tokens = int((data.get("usage") or {}).get("total_tokens") or 0)
         self.scheduler.record(slot, tokens=tokens)

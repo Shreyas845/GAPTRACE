@@ -1563,6 +1563,9 @@ def eval_e6(
     profile: Annotated[Profile, typer.Option()] = Profile.fast,
     llm: Annotated[LLMMode, typer.Option()] = LLMMode.real,
     max_calls: Annotated[int | None, typer.Option(help="LLM call budget per run.")] = None,
+    pools: Annotated[bool, typer.Option(
+        "--pools/--no-pools", help="Verify gaps on closure pools (slow) or skip them; the "
+        "E6 metrics use labels and alignments, not gap statuses.")] = True,
 ) -> None:
     """E6 on the dev ideas that name an anticipating paper or a target gap row (Addendum 6
     C2). Each idea is run end to end (pools and LLM answers are cached); gold is read only
@@ -1597,7 +1600,7 @@ def eval_e6(
                 outcome = run_pipeline(idea_text=_idea_text(None, res.idea_id), idea_id=res.idea_id,
                                        as_of=as_of.date(), profile=profile.value,
                                        snapshot_id=snap, real_llm=llm == LLMMode.real,
-                                       max_calls=max_calls,
+                                       max_calls=max_calls, store_db=pools,
                                        echo=lambda m: typer.echo(m, err=True))
                 run_dir, run_id = outcome.run_dir, outcome.run_id
             records: list[Any] = []

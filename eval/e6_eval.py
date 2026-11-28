@@ -116,6 +116,8 @@ def fill_from_run(result: E6IdeaResult, run_id: str, records: Sequence[BaseContr
     for d in details:
         if d.get("engine") != "e6_align":
             continue
+        if d.get("failure"):  # a claim without E6 features: the idea is incomplete, not a miss
+            result.failure = result.failure or f"E6 extraction failed: {d['failure']}"[:200]
         result.labels.append((d["claim_id"], d["label"]))
         for pid in d.get("anticipating_paper_ids", []):
             if pid in papers:
