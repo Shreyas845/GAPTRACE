@@ -32,10 +32,19 @@ E1 IdeaProfile(claims, facets) ─┬─> E2 discover (COMPETITOR papers, snapsh
   The same call returns, for each verified gap, a link (`direct`, `enabling` or `none`) with
   the condition IDs. Every quote is verified against the canonical text (the E4 matcher);
   unverified quotes are dropped and counted. NLI entailment of the quote sentence against the
-  claim is a further feature.
-- **Rule (engines/e6_align/rules.py, `e6-rules-1`, thresholds in config):**
+  claim is a further feature, used by the `e6-rules-2` gate.
+- **Second opinion (`e6-rules-2`, D-183; private):** for each quote that would make the claim
+  ANTICIPATED (at most 2 per claim, highest entailment first), one `e6_second_opinion` call
+  sees the claim, its facets and the quoted passage and answers `full`, `partial` or `none`.
+  It is the same Groq model with a narrower prompt, because private calls cannot use another
+  provider.
+- **Rule (engines/e6_align/rules.py, `e6-rules-2` since D-183, thresholds in config):**
   - **ANTICIPATED:** one paper has a verified quote with overlap `full`, strength
-    DEMONSTRATED or CLAIMED, and all of the claim's facets covered, and coverage is adequate.
+    DEMONSTRATED or CLAIMED (a caption quote counts as CLAIMED), all of the claim's facets
+    covered, NLI entailment >= 0.80 (E5's `met_entailment`) and a second opinion of `full`,
+    and coverage is adequate. A quote that fails the NLI gate or the second opinion makes the
+    claim PARTIALLY_ANTICIPATED, with the reason (`entailment_below_anticipated`,
+    `second_opinion_disagreement` or `second_opinion_missing`).
   - **PARTIALLY_ANTICIPATED:** a verified quote with overlap `full` or `partial` that covers
     at least one facet.
   - **NONE_FOUND_IN_SCOPE:** no qualifying quote, with adequate coverage (at least 5
@@ -130,6 +139,7 @@ E1 IdeaProfile(claims, facets) ─┬─> E2 discover (COMPETITOR papers, snapsh
 | E5 closure extraction | e4_closure_batch | public | Groq, Gemini, OpenRouter |
 | E5 second opinion | e5_second_opinion | public | OpenRouter, Gemini, Groq (not the extractor's provider) |
 | E6 anticipation + gap links | e6_anticipation | private | Groq, Ollama |
+| E6 second opinion | e6_second_opinion | private | Groq, Ollama |
 | E7 feasibility items | e7_feasibility | private | Groq, Ollama |
 | B2 baseline (eval only) | b2_status | public | any |
 

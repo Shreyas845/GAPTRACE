@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date
 from typing import Any, Literal
 
@@ -39,6 +39,7 @@ from core.llm.prompts import load_prompt
 from engines.common import EngineContext
 from engines.e4_evidence.quotes import MATCHER_VERSION
 from engines.e4_evidence.roles import PRIVATE_BATCH_CHARS, E4Stats, QuoteVerifier
+from engines.e5_verify.rules import is_caption
 from engines.e5_verify.verify import quote_premise
 from engines.e6_align.rules import (
     RULES_VERSION,
@@ -48,12 +49,15 @@ from engines.e6_align.rules import (
     GapLink,
     anticipation,
     gap_alignment,
+    needs_second_opinion,
 )
 
 ENGINE = "e6_align"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 PROMPT = ("e6_anticipation", "v1")
 SCHEMA_VERSION = "e6-anticipation-v1"
+SECOND_PROMPT = ("e6_second_opinion", "v1")
+SECOND_SCHEMA_VERSION = "e6-second-opinion-v1"
 CLOSEST_WORK_LIMIT = 3
 MAX_PASSAGES_PER_PAPER = 3
 # One call's passages plus the gap list, in characters (D-178): with the instructions, the
@@ -75,6 +79,11 @@ class GapLinkItem(BaseModel):
     gap_id: str
     relation: Literal["direct", "enabling", "none"]
     condition_ids: list[str] = Field(default_factory=list)
+
+
+class SecondOpinionAnswer(BaseModel):
+    verdict: Literal["full", "partial", "none"]
+    difference: str = ""
 
 
 class AnticipationAnswer(BaseModel):
@@ -223,9 +232,12 @@ def assess_claims(ctx: EngineContext, idea: IdeaProfile, gaps: Sequence[GapObjec
                                      f"claim={claim.claim_id}", 0.5)
             found.append((item, eid, chunk))
         records = {e.evidence_id: e for v in verifiers.values() for e in v.records.values()}
-        premises = [_premise(records[eid], chunk) for _i, eid, chunk in found
-                    if eid is not None]
-        scores = iter(nli.predict([(p, claim.text) for p in premises])) if premises else iter(())
+        premise_list = [_premise(records[eid], chunk) for _i, eid, chunk in found
+                        if eid is not None]  # one per found item, in order (NLI scores align)
+        premises = {eid: _premise(records[eid], chunk) for _i, eid, chunk in found
+                    if eid is not None}
+        scores = (iter(nli.predict([(p, claim.text) for p in premise_list])) if premise_list
+                  else iter(()))
         for item, eid, chunk in found:
             pid = chunk.paper_id
             features.append(AnticipationFeature(
@@ -234,7 +246,12 @@ def assess_claims(ctx: EngineContext, idea: IdeaProfile, gaps: Sequence[GapObjec
                 facets_covered=tuple(item.facets_covered),
                 available_date=prior.available_of(pid),
                 entailment=next(scores).entailment if eid is not None else None,
-                abstract_only=not prior.full_text_of(pid)))
+                abstract_only=not prior.full_text_of(pid),
+                caption=eid is not None and (is_caption(records[eid].quote)
+                                             or is_caption(premises[eid]))))
+        features, opinions = _second_opinions(llm, claim, features, records, papers,
+                                              {eid: chunk for _i, eid, chunk in found
+                                               if eid is not None}, t, out)
         coverage = E6Coverage(candidate_papers=len(dated), full_text_papers=full_text,
                               excluded_undated=undated, excluded_after_as_of=later,
                               extraction_failed=failure is not None)
@@ -262,9 +279,10 @@ def assess_claims(ctx: EngineContext, idea: IdeaProfile, gaps: Sequence[GapObjec
             closest_work_ids=closest[:CLOSEST_WORK_LIMIT], search_scope=scope,
             **ctx.prov(ENGINE, VERSION))
         out.claims.append(record)
-        out.details.append(_details(claim.claim_id, ant, aligned, features, records, links,
-                                    coverage, gaps, gap_evidence, stats, model, failure,
-                                    prompt.version, prompt.sha256, t))
+        out.details.append({**_details(claim.claim_id, ant, aligned, features, records, links,
+                                       coverage, gaps, gap_evidence, stats, model, failure,
+                                       prompt.version, prompt.sha256, t),
+                            "second_opinions": opinions})
     return out
 
 
@@ -318,6 +336,48 @@ def _ask(llm: LLMClient, prompt: Any, claim: Any, alias: Mapping[str, tuple[str,
         return None, None, "; ".join(failures) or None
     answer = AnticipationAnswer.model_construct(items=items, gap_links=list(links.values()))
     return answer, ", ".join(sorted(set(models))), "; ".join(failures) or None
+
+
+def _second_opinions(llm: LLMClient, claim: Any, features: list[AnticipationFeature],
+                     records: Mapping[str, EvidenceRecord], papers: Mapping[str, PaperRecord],
+                     chunks: Mapping[str, Chunk], t: E6Thresholds, out: E6Output
+                     ) -> tuple[list[AnticipationFeature], list[dict[str, Any]]]:
+    """e6-rules-2 (D-183): one private call per would-be ANTICIPATED quote (the best
+    `max_second_opinions` by entailment) asks whether the passage does the whole claim.
+    Private calls stay on Groq or a local model (D-174), so this is a second, narrower
+    prompt, not a second provider. A failed call leaves the opinion missing, which never
+    anticipates."""
+    asked = sorted((f for f in features if needs_second_opinion(f, claim.facets, t)),
+                   key=lambda f: -(f.entailment or 0.0))[:t.max_second_opinions]
+    if not asked:
+        return features, []
+    prompt = load_prompt(*SECOND_PROMPT)
+    verdicts: dict[str, str] = {}
+    log: list[dict[str, Any]] = []
+    for f in asked:
+        assert f.evidence_id is not None
+        record = records[f.evidence_id]
+        content = prompt.render(claim_text=claim.text,
+                                facets_json=json.dumps(claim.facets, ensure_ascii=False),
+                                paper_title=papers[f.paper_id].title, quote=record.quote,
+                                passage=chunks[f.evidence_id].text)
+        out.llm_calls += 1
+        try:
+            result = llm.structured([{"role": "user", "content": content}],
+                                    SecondOpinionAnswer, schema_version=SECOND_SCHEMA_VERSION,
+                                    temperature=0.0, role="second_opinion",
+                                    sensitivity="private", prompt=prompt, max_tokens=1000)
+        except (CallBudgetExhausted, NoProviderAvailable, LLMValidationError) as exc:
+            log.append({"evidence_id": f.evidence_id, "verdict": None,
+                        "failure": f"{type(exc).__name__}: {exc}"[:200]})
+            continue
+        verdicts[f.evidence_id] = result.value.verdict
+        log.append({"evidence_id": f.evidence_id, "verdict": result.value.verdict,
+                    "difference": result.value.difference,
+                    "model": f"{result.provider}/{result.model}",
+                    "prompt": f"{SECOND_PROMPT[0]}/{prompt.version}+{prompt.sha256[:12]}"})
+    return [replace(f, second_opinion=verdicts.get(f.evidence_id or ""))
+            for f in features], log
 
 
 def _premise(record: EvidenceRecord, chunk: Chunk) -> str:

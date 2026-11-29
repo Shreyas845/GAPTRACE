@@ -27,13 +27,14 @@ def feat(**kw: object) -> AnticipationFeature:
     base: dict[str, object] = dict(paper_id="P-1", evidence_id="E-1", quote_verified=True,
                                    overlap="full", strength="DEMONSTRATED",
                                    facets_covered=FACETS, available_date=date(2023, 5, 23),
-                                   entailment=0.4, abstract_only=False)
+                                   entailment=0.9, abstract_only=False,
+                                   second_opinion="full")
     base.update(kw)
     return AnticipationFeature(**base)  # type: ignore[arg-type]
 
 
 def test_rules_version() -> None:
-    assert RULES_VERSION == "e6-rules-1"
+    assert RULES_VERSION == "e6-rules-2"
 
 
 def test_full_overlap_with_all_facets_and_results_is_anticipated() -> None:
@@ -162,3 +163,66 @@ def test_no_links_is_none_found_and_unanchored() -> None:
     r = gap_alignment([GapLink("G-1", "none", ())], FROZEN, {"G-1": "OPEN"})
     assert (r.alignment, r.outcome) == ("NONE_FOUND", "UNANCHORED")
     assert "no_aligned_gap" in r.reason_codes
+
+
+
+# e6-rules-2 (D-183, docs/PROPOSAL_E6_RULES_2.md): the two TH-I06 cases. The features are
+# copied from run R-01M8HTYAQNP9PV9YT6MM5QBASB; 0.80 is E5's frozen met_entailment.
+
+CASE_A_FACETS = ("scale", "expense", "33B", "65B")
+CASE_B_FACETS = ("controlled experiment", "model sizes", "same data", "evaluation")
+
+
+def test_anticipated_entailment_reuses_the_e5_met_threshold() -> None:
+    from core.config.e5 import E5Thresholds
+
+    assert T.anticipated_entailment == E5Thresholds().met_entailment == 0.80
+
+
+def test_case_a_full_feature_with_near_zero_entailment_is_partial() -> None:
+    f = feat(overlap="full", strength="CLAIMED", facets_covered=CASE_A_FACETS,
+             entailment=0.007108125140553905, second_opinion="full")
+    r = anticipation([f], CASE_A_FACETS, ADEQUATE, AS_OF, T)
+    assert r.label == "PARTIALLY_ANTICIPATED"
+    assert "entailment_below_anticipated" in r.reason_codes
+
+
+def test_case_b_second_opinion_partial_blocks_anticipated() -> None:
+    f = feat(overlap="full", strength="DEMONSTRATED", facets_covered=CASE_B_FACETS,
+             entailment=0.9798513775967661, second_opinion="partial")
+    r = anticipation([f], CASE_B_FACETS, ADEQUATE, AS_OF, T)
+    assert r.label == "PARTIALLY_ANTICIPATED"
+    assert "second_opinion_disagreement" in r.reason_codes
+
+
+@pytest.mark.parametrize("opinion", ["none", "partial"])
+def test_any_disagreeing_second_opinion_blocks_anticipated(opinion: str) -> None:
+    r = anticipation([feat(second_opinion=opinion)], FACETS, ADEQUATE, AS_OF, T)
+    assert r.label == "PARTIALLY_ANTICIPATED"
+
+
+def test_missing_second_opinion_blocks_anticipated() -> None:
+    f = feat(overlap="full", strength="DEMONSTRATED", facets_covered=CASE_B_FACETS,
+             entailment=0.98, second_opinion=None)
+    r = anticipation([f], CASE_B_FACETS, ADEQUATE, AS_OF, T)
+    assert r.label == "PARTIALLY_ANTICIPATED" and "second_opinion_missing" in r.reason_codes
+
+
+def test_full_entailment_and_full_second_opinion_still_anticipate() -> None:
+    r = anticipation([feat(entailment=0.9, second_opinion="full")], FACETS, ADEQUATE, AS_OF, T)
+    assert r.label == "ANTICIPATED" and r.reason_codes == []
+
+
+def test_one_agreeing_feature_anticipates_beside_a_blocked_one() -> None:
+    blocked = feat(paper_id="P-2", evidence_id="E-2", entailment=0.1)
+    r = anticipation([blocked, feat()], FACETS, ADEQUATE, AS_OF, T)
+    assert r.label == "ANTICIPATED" and r.paper_ids == ["P-1"]
+
+
+def test_a_caption_is_capped_at_claimed_like_e5() -> None:
+    from engines.e6_align.rules import effective_strength
+
+    assert effective_strength(feat(caption=True)) == "CLAIMED"
+    assert effective_strength(feat(abstract_only=True)) == "CLAIMED"
+    assert effective_strength(feat()) == "DEMONSTRATED"
+    assert effective_strength(feat(strength="PROPOSED", caption=True)) == "PROPOSED"

@@ -5,7 +5,8 @@ is private. A scripted LLM stands in for the provider; no network."""
 from datetime import date
 from typing import Any
 
-from adapters.mocks import MockNLI, MockReranker
+from adapters.mocks import MockReranker
+from adapters.nli import NLIScores
 from contracts import Chunk, ClaimAssessment, IdeaProfile, PaperRecord, PaperRole
 from contracts.ids import run_id as new_run_id
 from core.config import PROFILES
@@ -15,6 +16,7 @@ from engines.e6_align import (
     UNDETERMINED_PREFIX,
     AnticipationAnswer,
     PriorArt,
+    SecondOpinionAnswer,
     assess_claims,
     internal_label,
 )
@@ -26,16 +28,36 @@ TEXT = ("We fine-tune a 4-bit quantized model with low-rank adapters on a single
 
 
 class ScriptedLLM:
-    def __init__(self, answer: dict[str, Any] | None = None, fail: bool = False) -> None:
-        self.answer, self.fail = answer, fail
+    """Anticipation calls answer from `answer`; second-opinion calls from `opinion` (None
+    fails that call)."""
+
+    def __init__(self, answer: dict[str, Any] | None = None, fail: bool = False,
+                 opinion: str | None = "full") -> None:
+        self.answer, self.fail, self.opinion = answer, fail, opinion
         self.calls: list[dict[str, Any]] = []
+        self.opinion_calls: list[dict[str, Any]] = []
 
     def structured(self, messages: Any, schema: Any, **kw: Any) -> Any:
+        if schema is SecondOpinionAnswer:
+            self.opinion_calls.append({"content": messages[-1]["content"], **kw})
+            if self.opinion is None:
+                raise NoProviderAvailable("No provider answered (groq: every key retired)")
+            value: Any = SecondOpinionAnswer.model_validate({"verdict": self.opinion,
+                                                             "difference": "d"})
+            return type("R", (), {"value": value, "provider": "groq", "model": "m"})()
         self.calls.append({"content": messages[-1]["content"], **kw})
         if self.fail:
             raise NoProviderAvailable("No provider answered (groq: every key rate-limited)")
         value = AnticipationAnswer.model_validate(self.answer or {})
         return type("R", (), {"value": value, "provider": "groq", "model": "m"})()
+
+
+class FixedNLI:
+    def __init__(self, entailment: float) -> None:
+        self.entailment = entailment
+
+    def predict(self, pairs: Any) -> list[Any]:
+        return [NLIScores(self.entailment, 1.0 - self.entailment, 0.0) for _ in pairs]
 
 
 def paper(pid: str, available: date) -> PaperRecord:
@@ -62,14 +84,14 @@ IDEA = IdeaProfile(idea_id="I-1", text="idea", claims=[
      "facets": ["4-bit quantization", "low-rank adapters"]}], **prov("e1_idea"))
 
 
-def run(llm: ScriptedLLM, **kw: Any) -> Any:
+def run(llm: ScriptedLLM, nli: Any = None, **kw: Any) -> Any:
     ctx = EngineContext(run_id=new_run_id(), as_of=AS_OF, is_mock=False,
                         profile=PROFILES["fast"], corpus_snapshot_id="S-test")
     gap = make_gap_object()
     cond = make_closure_condition()
     return assess_claims(ctx, IDEA, [gap], [cond], [], PAPERS, ROLES, [],
                          {"E-0000000000000001": make_evidence_record()}, PRIOR,
-                         llm, MockNLI(), MockReranker(), PROFILES["fast"].e6,  # type: ignore[arg-type]
+                         llm, nli or FixedNLI(0.95), MockReranker(), PROFILES["fast"].e6,  # type: ignore[arg-type]
                          **kw)
 
 
@@ -132,8 +154,9 @@ class PerCallLLM(ScriptedLLM):
         self.answers = answers
 
     def structured(self, messages: Any, schema: Any, **kw: Any) -> Any:
-        self.answer = self.answers[len(self.calls)]
-        self.fail = self.answer is None
+        if schema is not SecondOpinionAnswer:
+            self.answer = self.answers[len(self.calls)]
+            self.fail = self.answer is None
         return super().structured(messages, schema, **kw)
 
 
@@ -147,7 +170,7 @@ def test_passages_are_sent_in_size_bounded_batches_with_global_ids() -> None:
                       {"items": [item(passage_id="p5")],
                        "gap_links": [{"gap_id": "g1", "relation": "enabling"}]}])
     out = run(llm, batch_chars=gaps_chars + 2 * len(TEXT) + 10)
-    assert len(llm.calls) == 3 and out.llm_calls == 3
+    assert len(llm.calls) == 3 and len(llm.opinion_calls) == 1 and out.llm_calls == 4
     assert all(c["max_tokens"] <= 2500 for c in llm.calls)
     assert '"p5"' in llm.calls[2]["content"] and '"p1"' not in llm.calls[2]["content"]
     assert internal_label(out.claims[0]) == "ANTICIPATED"  # p5 maps to its own passage
@@ -163,3 +186,33 @@ def test_one_failed_batch_keeps_the_others_and_blocks_none_found() -> None:
     out = run(llm, batch_chars=gaps_chars + 2 * len(TEXT) + 10)
     assert len(llm.calls) == 3 and len(out.failures) == 1
     assert internal_label(out.claims[0]) == "UNDETERMINED"  # never NONE_FOUND_IN_SCOPE
+
+
+
+# e6-rules-2 (D-183): the second opinion.
+
+def test_a_disagreeing_second_opinion_keeps_the_claim_partial() -> None:
+    llm = ScriptedLLM({"items": [item()]}, opinion="partial")
+    out = run(llm)
+    assert internal_label(out.claims[0]) == "PARTIALLY_ANTICIPATED"
+    assert out.details[0]["second_opinions"][0]["verdict"] == "partial"
+    assert "second_opinion_disagreement" in out.details[0]["reason_codes"]
+
+
+def test_the_second_opinion_is_private_and_only_asked_for_would_be_anticipated() -> None:
+    llm = ScriptedLLM({"items": [item()]})
+    run(llm)
+    assert len(llm.opinion_calls) == 1
+    assert all(c["sensitivity"] == "private" for c in llm.opinion_calls)
+    partial_only = ScriptedLLM({"items": [item(overlap="partial")]})
+    run(partial_only)
+    low_nli = ScriptedLLM({"items": [item()]})
+    run(low_nli, nli=FixedNLI(0.2))
+    assert partial_only.opinion_calls == [] and low_nli.opinion_calls == []
+
+
+def test_a_failed_second_opinion_never_anticipates() -> None:
+    out = run(ScriptedLLM({"items": [item()]}, opinion=None))
+    assert internal_label(out.claims[0]) == "PARTIALLY_ANTICIPATED"
+    assert "second_opinion_missing" in out.details[0]["reason_codes"]
+    assert out.details[0]["second_opinions"][0]["verdict"] is None

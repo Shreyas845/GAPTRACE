@@ -15,7 +15,7 @@ from datetime import date
 
 from core.config.e6 import E6Thresholds
 
-RULES_VERSION = "e6-rules-1"
+RULES_VERSION = "e6-rules-2"  # NLI gate, second opinion, caption cap (D-183)
 ANTICIPATING_STRENGTHS = frozenset({"DEMONSTRATED", "CLAIMED"})
 
 
@@ -30,6 +30,8 @@ class AnticipationFeature:
     available_date: date | None
     entailment: float | None          # NLI of the quote sentence against the claim
     abstract_only: bool
+    second_opinion: str | None = None # "full" / "partial" / "none"; None when not obtained
+    caption: bool = False             # the quote (or its sentence) is a table/figure caption
 
 
 @dataclass(frozen=True)
@@ -74,6 +76,35 @@ def _covered(feature: AnticipationFeature, facets: Collection[str]) -> set[str]:
     return {_norm(f) for f in feature.facets_covered} & wanted
 
 
+def effective_strength(f: AnticipationFeature) -> str | None:
+    """As E5 (V2, Addendum 6 0.3): abstract-only or caption evidence is capped at CLAIMED."""
+    if f.strength == "DEMONSTRATED" and (f.abstract_only or f.caption):
+        return "CLAIMED"
+    return f.strength
+
+
+def guard_reasons(f: AnticipationFeature, t: E6Thresholds) -> list[str]:
+    """Why a full, all-facet feature may not anticipate (e6-rules-2); empty when it may."""
+    out = []
+    if f.entailment is None or f.entailment < t.anticipated_entailment:
+        out.append("entailment_below_anticipated")
+    if f.second_opinion is None:
+        out.append("second_opinion_missing")
+    elif f.second_opinion != "full":
+        out.append("second_opinion_disagreement")
+    return out
+
+
+def needs_second_opinion(f: AnticipationFeature, claim_facets: Sequence[str],
+                         t: E6Thresholds) -> bool:
+    """Only a candidate that passes every other ANTICIPATED test is worth a second call."""
+    wanted = {_norm(x) for x in claim_facets}
+    return (f.quote_verified and f.evidence_id is not None and f.overlap == "full"
+            and effective_strength(f) in ANTICIPATING_STRENGTHS
+            and _covered(f, claim_facets) >= wanted
+            and f.entailment is not None and f.entailment >= t.anticipated_entailment)
+
+
 def anticipation(features: Sequence[AnticipationFeature], claim_facets: Sequence[str],
                  coverage: E6Coverage, as_of: date, t: E6Thresholds) -> AnticipationResult:
     reasons: list[str] = []
@@ -91,14 +122,18 @@ def anticipation(features: Sequence[AnticipationFeature], claim_facets: Sequence
             usable.append(f)
     wanted = {_norm(x) for x in claim_facets}
 
-    full = [f for f in usable if f.overlap == "full" and f.strength in ANTICIPATING_STRENGTHS
-            and _covered(f, claim_facets) >= wanted]
+    candidates = [f for f in usable if f.overlap == "full"
+                  and effective_strength(f) in ANTICIPATING_STRENGTHS
+                  and _covered(f, claim_facets) >= wanted]
+    full = [f for f in candidates if not guard_reasons(f, t)]
     if full:
         return _result("ANTICIPATED", full, reasons)
+    for f in candidates:  # e6-rules-2: blocked candidates fall to PARTIALLY_ANTICIPATED
+        reasons.extend(guard_reasons(f, t))
 
     partial = [f for f in usable if _covered(f, claim_facets) or not wanted]
     if partial:
-        if any(f.overlap == "full" and f.strength not in ANTICIPATING_STRENGTHS
+        if any(f.overlap == "full" and effective_strength(f) not in ANTICIPATING_STRENGTHS
                for f in partial):
             reasons.append("strength_proposed")
         if any(f.overlap == "full" and _covered(f, claim_facets) < wanted for f in partial):

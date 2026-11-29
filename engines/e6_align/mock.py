@@ -29,3 +29,8 @@ def mock_anticipation(messages: Sequence[dict[str, str]]) -> dict[str, Any]:
         links.append({"gap_id": gaps[0]["id"], "relation": "direct",
                       "condition_ids": [gaps[0]["conditions"][0]["id"]]})
     return {"items": items, "gap_links": links}
+
+
+def mock_second_opinion_e6(messages: Sequence[dict[str, str]]) -> dict[str, Any]:
+    """Mock mode never anticipates: the second opinion is always `partial` (D-183)."""
+    return {"verdict": "partial", "difference": "mock second opinion"}

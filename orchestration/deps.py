@@ -27,8 +27,8 @@ from engines.e5_verify.conditions.mock import (
     mock_second_opinion,
 )
 from engines.e5_verify.verify import SecondOpinion
-from engines.e6_align import AnticipationAnswer
-from engines.e6_align.mock import mock_anticipation
+from engines.e6_align import AnticipationAnswer, SecondOpinionAnswer
+from engines.e6_align.mock import mock_anticipation, mock_second_opinion_e6
 from engines.e7_feasibility import FeasibilityItems
 from engines.e7_feasibility.measure import fixture_measurements, measure_hardware
 from engines.e7_feasibility.mock import mock_feasibility
@@ -40,6 +40,7 @@ MOCK_RESPONDERS: dict[Any, Any] = {E1Output: mock_e1_output, GapItems: mock_gap_
                                    CriticNotes: mock_critic_notes,
                                    SecondOpinion: mock_second_opinion,
                                    AnticipationAnswer: mock_anticipation,
+                                   SecondOpinionAnswer: mock_second_opinion_e6,
                                    FeasibilityItems: mock_feasibility}
 
 

@@ -11,6 +11,10 @@ class E6Thresholds(BaseModel):
     min_full_text_papers: int = 2      # ... of which this many with full text
     passages_per_claim: int = 12       # passages sent to the anticipation call per claim
     max_items: int = 12                # items the call may return
+    # e6-rules-2 (D-183): ANTICIPATED needs the quote's NLI entailment at E5's frozen
+    # met_entailment (not fitted to any dev idea) and a second opinion of "full".
+    anticipated_entailment: float = 0.80
+    max_second_opinions: int = 2       # second-opinion calls per claim (best candidates)
 
 
 class E7Settings(BaseModel):

@@ -26,13 +26,13 @@ work by plan section 1.
 | E5 verification rules (`e5-rules-3`), `verify-gap`, `eval-e5` with baselines B1-B3 | [implemented] | Phases 4B, 4C |
 | Shared cached gap pools between the workflow and `verify-gap`; `prebuild-pools` | [implemented] | Phase 4C (Addendum 6 0.5) |
 | Groq key rotation; private calls only to Groq or a local Ollama model (off by default) | [implemented] | Addendum 6 0.6, B6 |
-| E6 alignment: anticipation, gap alignment, gap outcome (`e6-rules-1`) | [implemented] | Phase 5 |
+| E6 alignment: anticipation, gap alignment, gap outcome (`e6-rules-1`, then `e6-rules-2`) | [implemented] | Phase 5 |
 | E7 feasibility: FACT / CONCLUSION / HYPOTHESIS items, measured hardware, no composite score (`e7-rules-1`) | [implemented] | Phase 5 |
 | E8 templated report, citation and wording checks, Markdown and PDF export | [implemented] | Phase 5 |
 | FastAPI backend, background jobs with heartbeat and timeout, local web UI (plain HTML and JS) | [implemented] | Phase 5 (D-161, D-162) |
 | `prebuild` and offline replay for the demo | [implemented] | Phase 5 |
 | One GPU user at a time across processes (`.cache/gpu.lock`) | [implemented] | Phase 5 (D-182) |
-| E6 NLI gate and second opinion (`e6-rules-2`) | [planned] | Proposed in `docs/PROPOSAL_E6_RULES_2.md`, not applied |
+| E6 NLI gate, private second opinion and caption cap (`e6-rules-2`) | [implemented] | Phase 5 (D-183); proposal in `docs/PROPOSAL_E6_RULES_2.md` |
 | `eval-e6` on the dev ideas | [implemented] | Phase 5 |
 | E6 contestedness | [planned] | Not built in Phase 5 |
 | React UI and SSE progress | [planned] | Replaced for now by a plain page that polls (D-162) |
