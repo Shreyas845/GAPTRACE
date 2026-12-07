@@ -30,7 +30,7 @@ EXPECTED_TABLES = {
     "document_texts", "paper_metadata", "pdf_acquisitions", "citation_edges", "snapshots",
     "snapshot_papers", "document_parses",
     "paper_available_dates", "gap_pools", "gap_pool_papers", "condition_sets",
-    "verdict_details", "assessment_details",
+    "verdict_details", "assessment_details", "pool_rankings",
 }
 
 

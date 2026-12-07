@@ -204,3 +204,77 @@ def test_the_ui_files_are_served_locally_and_name_no_external_host(tmp_path: Pat
         assert served.status_code == 200, f
         text = served.text.replace("http://www.w3.org/2000/svg", "")  # a namespace, not a URL
         assert "http://" not in text and "https://" not in text and "//cdn" not in text, f
+
+
+# -- stored-run player (D-187): read-only views of finished run folders ---------------------
+
+STORED_ID = "R-01TESTSTORED0000000000000A"
+
+
+def write_stored_run(root: Path, run_id: str, *, allowed: bool) -> None:
+    """A finished run folder as the runner writes it (summary, Report contract, run log)."""
+    folder = root / run_id
+    (folder / "contracts").mkdir(parents=True)
+    message = "Export allowed." if allowed else "Export refused: 1 unverified quote(s)."
+    (folder / "summary.json").write_text(json.dumps({
+        "run_id": run_id, "idea_id": "TH-I06", "as_of_date": "2026-12-01",
+        "corpus_snapshot_id": "S-1", "profile": {"name": "fast"}, "is_mock": False,
+        "started_at": "2026-12-07T10:00:00+00:00", "finished_at": "2026-12-07T10:02:00+00:00",
+        "export": {"allowed": allowed, "message": message}, "llm_calls": {},
+        "incomplete_gaps": {}}), encoding="utf-8")
+    report = make_report().model_dump(mode="json")
+    (folder / "contracts" / "Report.json").write_text(json.dumps([report]), encoding="utf-8")
+    events = [("2026-12-07T10:00:00+00:00", {"event": "run_started"}),
+              ("2026-12-07T10:00:05+00:00", {"event": "llm_call", "prompt": "e1_formalize"}),
+              ("2026-12-07T10:00:40+00:00", {"event": "llm_call", "prompt": "e4_gap_source"}),
+              ("2026-12-07T10:01:00+00:00", {"event": "pool_ranking"}),
+              ("2026-12-07T10:01:10+00:00", {"event": "llm_call", "prompt": "e4_closure_batch"}),
+              ("2026-12-07T10:01:50+00:00", {"event": "llm_call", "prompt": "e6_anticipation"}),
+              ("2026-12-07T10:02:00+00:00", {"event": "run_finished"})]
+    (folder / "run.log.jsonl").write_text("".join(
+        json.dumps({"ts": ts, "run_id": run_id, **e}) + "\n" for ts, e in events),
+        encoding="utf-8")
+    (folder / "report.md").write_text("# stored report", encoding="utf-8")
+    write_pdf("<p>stored report</p>", folder / "report.pdf")
+
+
+def refuses(**kw: Any) -> Any:
+    raise AssertionError("the stored-run player must not start an engine run")
+
+
+def test_a_stored_run_is_listed_played_and_shown_without_running_an_engine(
+        tmp_path: Path) -> None:
+    write_stored_run(tmp_path, STORED_ID, allowed=True)
+    c, _ = client(tmp_path, runner=refuses)
+    listed = c.get("/api/stored-runs").json()
+    assert [r["run_id"] for r in listed] == [STORED_ID]
+    assert listed[0]["idea_id"] == "TH-I06" and listed[0]["export_allowed"] is True
+    view = c.get(f"/api/stored-runs/{STORED_ID}").json()
+    assert view["duration_s"] == 120.0 and view["steps"][0] == "e1_idea"
+    stages = {s["step"]: s for s in view["timeline"]}
+    assert list(stages) == view["steps"]
+    assert stages["e1_idea"]["start_s"] == 5.0 and stages["e4_extract"]["start_s"] == 40.0
+    assert stages["e2_closure"]["events"] == 1 and stages["e4_closure"]["start_s"] == 70.0
+    assert stages["e6_align"]["end_s"] == 110.0 and stages["e8_report"]["end_s"] == 120.0
+    assert stages["e3_landscape"]["start_s"] is None  # nothing logged: shown as such
+    report = c.get(f"/api/stored-runs/{STORED_ID}/report").json()
+    assert set(REPORT_KEYS) <= set(report) and set(ADDED_KEYS) <= set(report)
+    assert report["export_allowed"] is True and report["export_message"] == "Export allowed."
+    assert c.get(f"/api/stored-runs/{STORED_ID}/export/md").text == "# stored report"
+    assert c.get(f"/api/stored-runs/{STORED_ID}/export/pdf").status_code == 200
+    assert c.get("/api/runs").json() == []  # no job was created
+
+
+def test_a_stored_run_keeps_its_export_refusal_and_bad_ids_are_404(tmp_path: Path) -> None:
+    write_stored_run(tmp_path, STORED_ID, allowed=False)
+    c, _ = client(tmp_path, runner=refuses)
+    report = c.get(f"/api/stored-runs/{STORED_ID}/report").json()
+    assert report["export_allowed"] is False
+    assert report["export_message"] == "Export refused: 1 unverified quote(s)."
+    for fmt in ("md", "pdf"):
+        refused = c.get(f"/api/stored-runs/{STORED_ID}/export/{fmt}")
+        assert refused.status_code == 409
+        assert refused.json()["detail"] == "Export refused: 1 unverified quote(s)."
+    for bad in ("R-unknown", "..", "R-01TESTSTORED0000000000000B", "jobs"):
+        assert c.get(f"/api/stored-runs/{bad}").status_code == 404
+        assert c.get(f"/api/stored-runs/{bad}/report").status_code == 404

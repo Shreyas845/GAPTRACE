@@ -132,7 +132,8 @@ def pool_assess(svc: BuildServices, reranker: Reranker, nli: NLIModel, llm: LLMC
         pool_id = ensure_gap_pool(svc, reranker, gap, source, t0, frozen, ctx.as_of, size)
         pp = pool_passages(svc.engine, svc.embedder, reranker, pool_id, ctx.as_of, frozen,
                            source, profile.passages_per_condition,
-                           query_instruction=query_instruction)
+                           query_instruction=query_instruction, run_id=ctx.run_id,
+                           is_mock=ctx.is_mock)
         coverage = CoverageRecord(
             full_text_papers=pp.full_text_papers,
             passages_per_condition={c: len(v) for c, v in pp.by_condition.items()},

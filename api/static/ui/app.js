@@ -2,6 +2,7 @@
 // nothing is fetched from outside 127.0.0.1.
 //   #/                      Start
 //   #/run/JOB               Live run (reconnects on reload)
+//   #/stored/RUN            Replay of a stored run (no engine call); then JOB = stored:RUN
 //   #/results/JOB[/GAP]     Results
 //   #/report/JOB            Report and export
 //   #/evidence/JOB[/TAB]    Full evidence
@@ -31,7 +32,10 @@ async function withReport(jobId, render) {
     job = await api.job(jobId);
   } catch (err) {
     setHeader();
-    if (err.status === 404) {
+    if (err.status === 404 && api.isStored(jobId)) {
+      failure(main, "No stored run with this ID", "Only finished run folders under runs/ can be replayed.",
+        `<a class="primary" href="#/">${icon("arrow")} Back to start</a>`);
+    } else if (err.status === 404) {
       failure(main, "This run is no longer on the server",
         "The local server keeps jobs in memory, so a restart forgets them. Start the run again.",
         `<a class="primary" href="#/">${icon("arrow")} Back to start</a>`);
@@ -60,6 +64,11 @@ async function route() {
   if (!first) { scrollTo({ top: 0 }); main.focus({ preventScroll: true }); }
   first = false;
   if (!name || !id) { await renderStart(main); return; }
+  if (name === "stored") {
+    api.startPlayback(`stored:${id}`);
+    location.replace(`#/run/${encodeURIComponent(`stored:${id}`)}`);
+    return;
+  }
   if (name === "run") { renderLive(main, id); return; }
   const pages = {
     results: (r, j) => { setHeader({ jobId: id, job: j, active: "results" }); renderResults(main, r, j, { gap: extra || null }); },

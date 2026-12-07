@@ -47,6 +47,7 @@ With `prefers-reduced-motion`, everything appears in its final state with no mov
 | Route | Screen |
 | --- | --- |
 | `#/` | **Start.** A canvas particle field (at most 1500 dots) drifts, then forms "GapTrace"; the cursor repels the dots and they spring back. On submit the dots form the idea's first words (or "Replay TH-I06"). The loop pauses when the tab is hidden and sleeps once the dots settle; with reduced motion the word is drawn once. One idea box, Options (as-of date, snapshot, live or mock for typed ideas), three demo replay chips, and one line on what the tool shows and does not claim. |
+| `#/stored/RUN` | **Replay of a stored run** (D-187). Plays a finished run folder's logged stage order at a watchable pace with no engine call, then opens its Results, Report and Full evidence (job ID `stored:RUN`). The Start screen offers the newest stored real run of each demo idea; the "Re-run" chips run the engine again offline from the cache. |
 | `#/run/JOB` | **Live run.** The plain-words status line, the E1 to E8 strip in run order (E5 groups forming, closure retrieval, the closure step and verification, with a pip per step), a dot flow up to the running stage, and the job log as a feed. Polling the job makes a reload reconnect; a job the server forgot (restart) says so. Stage counts (papers found, papers read, quotes verified, gaps, claims) come from the finished run's report only; while the run is going the strip says that counts appear when the report is ready. The dot stream thins at each stage by the ratio of those counts (log scale). |
 | `#/results/JOB` | **Results**, reduced density: Replay chip with an "i" popover (idea ID, as-of, snapshot, run, profile); the idea clamped to 2 lines with "Show full"; Anticipation as one headline sentence, claim chips with their labels and one short verified quote; the gap timeline as single-line rows (statement, line, badge; source paper and dates on hover or focus; a diamond for the closing paper); Feasibility as five chips (facts and hypotheses); Undetermined as a count with "Why?"; one export-status chip. A magnifier on each section and each gap row opens the evidence drawer. |
 | `#/report/JOB` | **Report.** The export status with the exact export message, the quote and wording checks, Markdown and PDF downloads only when export is allowed, and the report preview. |
@@ -66,7 +67,8 @@ the closing-paper diamond pulses once. In the drawer the quote's highlight sweep
 ## Data the API does not return (proposals)
 
 P-UI-1 and P-UI-2 were approved on 2026-12-07 as additive, read-only report fields and are
-implemented (D-185, see below). P-UI-3 to P-UI-7 remain proposals.
+implemented (D-185, see below). P-UI-6, the stored-run player, is implemented (D-187; it was
+asked for as "P-UI-4"). P-UI-3, P-UI-4, P-UI-5 and P-UI-7 remain proposals.
 
 | ID | Needed for | Missing today | Proposal |
 | --- | --- | --- | --- |
@@ -75,7 +77,7 @@ implemented (D-185, see below). P-UI-3 to P-UI-7 remain proposals.
 | P-UI-3 | Drawer: the quote highlighted in its passage, and the section | Quotes come without the chunk text or a section name | A read-only route `GET /api/runs/{job_id}/passages/{chunk_id}` returning the chunk text and section, for chunks the report cites |
 | P-UI-4 | A link to the paper | Only the paper ID and title | Part of the P-UI-1 `papers` map (arXiv ID or DOI, giving the URL) |
 | P-UI-5 | Live feed of papers found and passages read | The job log holds step names and pool progress only | Add paper titles and passage counts as log lines, still with no idea text and no keys |
-| P-UI-6 | Replay and showing a stored run | Jobs live in memory; a stored run cannot be opened | A read-only route `GET /api/stored-runs/{run_id}/report` with the same shape as the job report |
+| P-UI-6 | Replay and showing a stored run | Implemented (D-187) as the stored-run player | `GET /api/stored-runs`, `/{run_id}`, `/{run_id}/report`, `/{run_id}/export/{fmt}`; route `#/stored/RUN` |
 | P-UI-7 | "Recommendations" | Not produced by any engine | Leave it out; show feasibility only |
 
 ### Additive report fields (D-185)

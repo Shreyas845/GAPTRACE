@@ -565,10 +565,35 @@ class GapPoolPaperRow(Base):
     document_id: Mapped[str | None] = mapped_column(String(64))
 
 
+class PoolRankingRow(Base):
+    """The ranked passages of one closure pool, condition and as-of date (D-186): the dense
+    candidate IDs in order, then the top `k` after the cross-encoder with their scores. A
+    later run of the same key reads this instead of ranking again, so a replay sends the same
+    prompts whatever else the corpus gained. Append-only."""
+
+    __tablename__ = "pool_rankings"
+    __append_only__ = True
+
+    ranking_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    pool_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    condition_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    as_of: Mapped[date] = mapped_column(Date, nullable=False)
+    k: Mapped[int] = mapped_column(Integer, nullable=False)
+    ranking_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    embedder_model: Mapped[str] = mapped_column(String(128), nullable=False)
+    reranker_model: Mapped[str] = mapped_column(String(128), nullable=False)
+    dense_ids: Mapped[list[Any]] = json_list()
+    ranked: Mapped[list[Any]] = json_list()
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    is_mock: Mapped[bool] = mapped_column(Boolean, nullable=False)
+
+
 IMMUTABLE_INTERNAL_TABLES = frozenset({DocumentTextRow.__tablename__,
                                        DocumentParseRow.__tablename__,
                                        PaperAvailableDateRow.__tablename__,
                                        ConditionSetRow.__tablename__,
                                        VerdictDetailRow.__tablename__,
                                        GapPoolRow.__tablename__,
-                                       GapPoolPaperRow.__tablename__})
+                                       GapPoolPaperRow.__tablename__,
+                                       PoolRankingRow.__tablename__})

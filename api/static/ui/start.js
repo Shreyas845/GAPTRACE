@@ -1,11 +1,13 @@
-// Start screen: one idea box, three demo replays, and what the tool does and does not claim.
+// Start screen: one idea box, the demo ideas (replay a stored run, or re-run offline from the
+// cache), and what the tool does and does not claim.
 import * as api from "./api.js";
 import { ParticleField } from "./particles.js";
 import { $, setHeader, toast } from "./ui.js";
 import { esc, icon } from "./vocab.js";
 
-// The prebuilt demo runs (`gaptrace prebuild`): replayed from the LLM cache and stored pools,
-// with no network. Each idea uses the snapshot its demo cache was built on.
+// The prebuilt demo ideas (`gaptrace prebuild`). "Replay" plays the newest stored real run of
+// the idea from its run folder (no engine call). "Re-run offline" runs the engine again from
+// the LLM cache and stored pools, with no network. Each idea uses its demo cache's snapshot.
 const DEMOS = [
   { id: "TH-I06", snapshot: "S-b52ec2bcfe23c873" },
   { id: "TH-I04", snapshot: "S-b52ec2bcfe23c873" },
@@ -54,8 +56,11 @@ export async function renderStart(main) {
         </div>
         <p class="form-err" id="form-err" role="alert" hidden></p>
       </form>
-      <div class="examples" id="examples" aria-label="Demo replays">
-        <span class="ex-l">Or replay a stored demo run</span>
+      <div class="examples" id="stored" aria-label="Replay a stored run">
+        <span class="ex-l">Or replay a stored run</span>
+      </div>
+      <div class="examples" id="examples" aria-label="Re-run a demo offline">
+        <span class="ex-l">or re-run a demo offline</span>
       </div>
       <p class="claims"><b>Shows</b> gap verdicts and anticipation labels from versioned rules, each tied to a verified quote.
         <b>Does not claim</b> that an idea is new, and gives no score. UNDETERMINED is a result, not an error.</p>
@@ -73,8 +78,20 @@ export async function renderStart(main) {
   const demos = DEMOS.filter((d) => !cfg.idea_ids || known.has(d.id));
   $("#examples").insertAdjacentHTML("beforeend", demos.map((d) => `
     <button class="ex" data-id="${esc(d.id)}" data-snapshot="${esc(d.snapshot)}">
-      ${icon("replay")}<span>Replay <b>${esc(d.id)}</b></span></button>`).join("")
+      ${icon("arrow")}<span>Re-run <b>${esc(d.id)}</b></span></button>`).join("")
     || `<span class="subtle">No demo idea is available on this server.</span>`);
+  let runs = [];
+  try { runs = await api.storedRuns(); } catch { /* the chips below say so */ }
+  // Newest real run per demo idea; one whose gaps all have a verdict comes first.
+  const pick = (id) => {
+    const mine = runs.filter((r) => r.idea_id === id && !r.is_mock);
+    return mine.find((r) => !r.incomplete_gaps) || mine[0];
+  };
+  const stored = DEMOS.map((d) => pick(d.id)).filter(Boolean);
+  $("#stored").insertAdjacentHTML("beforeend", stored.map((r) => `
+    <a class="ex" href="#/stored/${esc(r.run_id)}" title="Run ${esc(r.run_id)}, as of ${esc(r.as_of)}">
+      ${icon("replay")}<span>Replay <b>${esc(r.idea_id)}</b></span></a>`).join("")
+    || `<span class="subtle">No stored run of a demo idea is on this machine.</span>`);
 
   const busy = (on) => { document.querySelectorAll("#ask button, #examples button").forEach((b) => { b.disabled = on; }); };
 

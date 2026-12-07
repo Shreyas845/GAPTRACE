@@ -241,3 +241,166 @@ def test_verify_gap_stores_append_only_verdicts_with_details(world: World) -> No
     with Session(world.engine) as session:
         assert session.scalar(select(VerdictDetailRow.detail_id).where(
             VerdictDetailRow.detail_id == after.detail_id)) is not None
+
+
+def test_a_pool_document_chunked_under_another_record_of_the_paper_is_not_a_keyerror(
+        world: World) -> None:
+    """TH-I01 (G-1a5c9b6430a19300): two records of one paper share one PDF document, and its
+    chunks carry the other record's ID, which is not a pool paper. The passage belongs to the
+    pool paper that owns the document; before the fix this raised KeyError."""
+    from sqlalchemy import update
+
+    from contracts.models import ClosureCondition, PaperRecord
+    from core.db import repository
+    from engines.e2_corpus.pool import pool_passages
+
+    with Session(world.engine) as session:
+        pool_id = session.scalar(select(GapPoolPaperRow.pool_id).where(
+            GapPoolPaperRow.paper_id == W4, GapPoolPaperRow.selected.is_(True)).limit(1))
+        doc = session.scalar(select(GapPoolPaperRow.document_id).where(
+            GapPoolPaperRow.pool_id == pool_id, GapPoolPaperRow.paper_id == W4))
+        source = repository.load_in(session, PaperRecord, "paper_id", [W1])[0]
+    assert pool_id and doc
+    probe = ClosureCondition(
+        condition_id="K-dupdoc", gap_id="G-dupdoc", text="long contexts retrieval generation",
+        required=True, review_state="FROZEN", frozen_at=datetime(2026, 11, 26, tzinfo=UTC),
+        version=1, run_id="R-01TESTGAPPOOL0000000000000",
+        created_at=datetime(2026, 11, 26, tzinfo=UTC), producer="test", is_mock=True)
+    with Session(world.engine) as session, session.begin():
+        session.execute(update(ChunkRow).where(ChunkRow.document_id == doc)
+                        .values(paper_id="P-otherrecordofw4"))
+    try:
+        found = pool_passages(world.engine, world.svc.embedder, MockReranker(), pool_id,
+                              POOL_AS_OF, [probe], source, 50)
+    finally:
+        with Session(world.engine) as session, session.begin():
+            session.execute(update(ChunkRow).where(ChunkRow.document_id == doc)
+                            .values(paper_id=W4))
+    mine = [p for p in found.by_condition["K-dupdoc"] if p.chunk.document_id == doc]
+    assert mine and all(p.paper.paper_id == W4 for p in mine)
+
+
+class _Refuses:
+    """An embedder or reranker that fails if called: a stored ranking must not need one."""
+
+    model_id = "test-model"
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        raise AssertionError("embedder called although a ranking is stored")
+
+    def score(self, query: str, texts: list[str]) -> list[float]:
+        raise AssertionError("reranker called although a ranking is stored")
+
+
+class _NamedReranker(MockReranker):
+    model_id = "test-model"
+
+
+class _NamedEmbedder:
+    model_id = "test-model"
+
+    def __init__(self, inner: object) -> None:
+        self.inner = inner
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        return self.inner.embed(texts)  # type: ignore[attr-defined]
+
+
+class _Captured(Exception):
+    pass
+
+
+class _CaptureLLM:
+    def __init__(self) -> None:
+        self.messages: list[str] = []
+
+    def structured(self, messages: list[dict[str, str]], schema: object,
+                   **_: object) -> object:
+        import json
+        self.messages.append(json.dumps(messages, ensure_ascii=False, sort_keys=True))
+        raise _Captured
+
+
+def _closure_prompt(found: object, condition: object, source_title: str) -> str:
+    from engines.e4_evidence.roles import ClosurePassage, extract_closure_batch
+
+    llm = _CaptureLLM()
+    passages = [ClosurePassage(p.chunk, p.paper, p.abstract_only)
+                for p in found.by_condition[condition.condition_id]]  # type: ignore[attr-defined]
+    with pytest.raises(_Captured):
+        extract_closure_batch(EngineContext(run_id="R-01TESTRANK0000000000000000",
+                                            as_of=POOL_AS_OF, is_mock=True,
+                                            profile=PROFILES["fast"], corpus_snapshot_id="S-test"),
+                              passages, condition.condition_id,  # type: ignore[attr-defined]
+                              condition.text, source_title,  # type: ignore[attr-defined]
+                              lambda _d: None, llm)  # type: ignore[arg-type]
+    return llm.messages[0]
+
+
+def test_a_stored_ranking_is_read_back_and_gives_byte_identical_prompts(world: World) -> None:
+    """D-186: the first E5 use of a pool stores each condition's ranking; a later run of the
+    same pool, condition and date reads it (no embedder or reranker call), so the closure
+    prompt is byte-identical whatever else the corpus gained."""
+    from contracts.models import ClosureCondition, PaperRecord
+    from core.db import repository
+    from core.db.models import PoolRankingRow
+    from engines.e2_corpus.pool import RANKING_VERSION, pool_passages
+
+    with Session(world.engine) as session:
+        pool_id = session.scalar(select(GapPoolPaperRow.pool_id).where(
+            GapPoolPaperRow.paper_id == W4, GapPoolPaperRow.selected.is_(True)).limit(1))
+        source = repository.load_in(session, PaperRecord, "paper_id", [W1])[0]
+    assert pool_id
+    cond = ClosureCondition(
+        condition_id="K-stored-rank", gap_id="G-stored-rank",
+        text="retrieval augmented generation with long contexts", required=True,
+        review_state="FROZEN", frozen_at=datetime(2026, 11, 26, tzinfo=UTC), version=1,
+        run_id="R-01TESTGAPPOOL0000000000000", created_at=datetime(2026, 11, 26, tzinfo=UTC),
+        producer="test", is_mock=True)
+    embedder, reranker = _NamedEmbedder(world.svc.embedder), _NamedReranker()
+    first = pool_passages(world.engine, embedder, reranker, pool_id, POOL_AS_OF, [cond],
+                          source, 5, run_id="R-01TESTRANK0000000000000001", is_mock=True)
+    again = pool_passages(world.engine, _Refuses(), _Refuses(), pool_id,  # type: ignore[arg-type]
+                          POOL_AS_OF, [cond], source, 5,
+                          run_id="R-01TESTRANK0000000000000002", is_mock=True)
+    ranked = [(p.chunk.chunk_id, p.rerank) for p in first.by_condition[cond.condition_id]]
+    assert ranked and ranked == [(p.chunk.chunk_id, p.rerank)
+                                 for p in again.by_condition[cond.condition_id]]
+    assert _closure_prompt(first, cond, source.title).encode() == \
+        _closure_prompt(again, cond, source.title).encode()
+    with Session(world.engine) as session:
+        rows = session.scalars(select(PoolRankingRow).where(
+            PoolRankingRow.pool_id == pool_id,
+            PoolRankingRow.condition_id == cond.condition_id)).all()
+    assert len(rows) == 1  # stored once, by the first run, then only read
+    row = rows[0]
+    assert row.run_id == "R-01TESTRANK0000000000000001" and row.is_mock
+    assert row.ranking_version == RANKING_VERSION and row.k == 5
+    assert [r[0] for r in row.ranked] == [c for c, _ in ranked]
+    assert [r[1] for r in row.ranked] == list(range(1, len(ranked) + 1))
+    assert set(row.ranked[i][0] for i in range(len(ranked))) <= set(row.dense_ids)
+
+
+def test_without_a_run_id_nothing_is_stored_or_read(world: World) -> None:
+    """Baselines B1/B2 rank on every call, as before D-186."""
+    from contracts.models import ClosureCondition, PaperRecord
+    from core.db import repository
+    from core.db.models import PoolRankingRow
+    from engines.e2_corpus.pool import pool_passages
+
+    with Session(world.engine) as session:
+        pool_id = session.scalar(select(GapPoolPaperRow.pool_id).where(
+            GapPoolPaperRow.paper_id == W4, GapPoolPaperRow.selected.is_(True)).limit(1))
+        source = repository.load_in(session, PaperRecord, "paper_id", [W1])[0]
+        before = len(session.scalars(select(PoolRankingRow.ranking_id)).all())
+    assert pool_id
+    cond = ClosureCondition(
+        condition_id="K-no-store", gap_id="G-no-store", text="passage compression readers",
+        required=True, review_state="FROZEN", frozen_at=datetime(2026, 11, 26, tzinfo=UTC),
+        version=1, run_id="R-01TESTGAPPOOL0000000000000",
+        created_at=datetime(2026, 11, 26, tzinfo=UTC), producer="test", is_mock=True)
+    found = pool_passages(world.engine, world.svc.embedder, MockReranker(), pool_id,
+                          POOL_AS_OF, [cond], source, 5)
+    assert found.by_condition[cond.condition_id]
+    with Session(world.engine) as session:
+        assert len(session.scalars(select(PoolRankingRow.ranking_id)).all()) == before

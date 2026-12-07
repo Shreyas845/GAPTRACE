@@ -27,7 +27,8 @@ export function setHeader({ jobId = null, job = null, active = null } = {}) {
     ["results", "Results"], ["report", "Report"], ["evidence", "Full evidence"],
   ].map(([r, label]) => `<a href="#/${r}/${esc(jobId)}" ${active === r ? 'aria-current="page"' : ""}>${label}</a>`).join("") : "";
   if (!job) { meta.innerHTML = ""; return; }
-  const kind = job.mode === "offline" ? ["replay", icon("replay"), "Replay of a stored run"]
+  const kind = job.mode === "stored" ? ["replay", icon("replay"), "Replay of a stored run"]
+    : job.mode === "offline" ? ["replay", icon("replay"), "Offline re-run from cache"]
     : job.mode === "mock" ? ["mock", icon("warn"), "Mock data, never exported"]
       : ["live", '<span class="dot"></span>', "Live run"];
   meta.innerHTML = `

@@ -101,6 +101,12 @@ export async function renderLive(main, jobId) {
       job = await api.job(jobId);
       failures = 0;
     } catch (err) {
+      if (err.status === 404 && api.isStored(jobId)) {
+        failure(main, "No stored run with this ID", "Only finished run folders under runs/ can be replayed.",
+          `<a class="primary" href="#/">${icon("arrow")} Back to start</a>`);
+        leaveLive();
+        return;
+      }
       if (err.status === 404) {
         failure(main, "This run is no longer on the server",
           "The local server keeps jobs in memory, so a restart forgets them. Start the run again from the start screen.",
@@ -118,12 +124,14 @@ export async function renderLive(main, jobId) {
       finishedOnce = true;
       await finished(job);
     }
-    if (job.status === "queued" || job.status === "running") timer = setTimeout(poll, 1000);
+    if (job.status === "queued" || job.status === "running") timer = setTimeout(poll, api.isStored(jobId) ? 250 : 1000);
   };
 
   function update(job) {
     setHeader({ jobId, job, active: null });
-    const kind = job.mode === "offline" ? "Replay of a stored run · no network" : job.mode === "mock" ? "Mock run · never exported" : "Live run";
+    const kind = job.mode === "stored" ? "Replay of a stored run · no engine call"
+      : job.mode === "offline" ? "Offline re-run · cached answers, no network"
+        : job.mode === "mock" ? "Mock run · never exported" : "Live run";
     $("#live-kind").textContent = `${job.idea_id || "Typed idea"} · ${kind}`;
     const line = {
       queued: "Waiting for the previous run to finish…",
@@ -134,7 +142,9 @@ export async function renderLive(main, jobId) {
     }[job.status] || job.status;
     $("#live-h").textContent = line;
     const done = job.steps_done.length, all = job.steps.length;
-    $("#live-sub").textContent = `${done} of ${all} steps done · ${fmtElapsed(job.elapsed_s)} elapsed`;
+    $("#live-sub").textContent = job.mode === "stored"
+      ? `${done} of ${all} steps · ${fmtElapsed(job.elapsed_s)} into the stored run · played faster than it ran`
+      : `${done} of ${all} steps done · ${fmtElapsed(job.elapsed_s)} elapsed`;
     let frontier = 0;
     document.querySelectorAll("#nodes .node").forEach((li, i) => {
       const st = job.status === "finished" ? "done" : nodeState(NODES[i], job);
@@ -171,7 +181,7 @@ export async function renderLive(main, jobId) {
     flow.setDensity(NODES.map((n) => counts[n.e]));
     $("#strip-note").textContent = "Counts from this run's report. Dot density follows them on a log scale.";
     $("#live-actions").innerHTML = `
-      <a class="primary big" id="open-results" href="#/results/${esc(jobId)}">Open the results ${icon("arrow")}</a>
+      <a class="primary big" id="open-results" href="#/results/${encodeURIComponent(jobId)}">Open the results ${icon("arrow")}</a>
       <p class="export-line">${report.export_allowed ? `${icon("check")} ` : `${icon("warn")} `}${esc(report.export_message)}</p>`;
     $("#open-results").focus({ preventScroll: true });
     setHeader({ jobId, job, active: null });

@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
 
+from api import stored
 from api.enrich import RecordStore, empty, enrich
 from api.jobs import JobManager, RunRequest
 from engines.e8_report import render_markdown
@@ -113,5 +114,49 @@ def create_app(manager: JobManager, *, defaults: dict[str, Any] | None = None,
             raise HTTPException(404, "export file missing")
         media = "text/markdown" if fmt == "md" else "application/pdf"
         return FileResponse(path, media_type=media, filename=f"gaptrace-{job_id}.{fmt}")
+
+    # -- stored-run player (D-187): read-only views of finished run folders; no engine runs --
+    stored_extras: dict[str, dict[str, Any]] = {}
+
+    def stored_or_404(read: Any, run_id: str) -> Any:
+        try:
+            return read(manager.runs_dir, run_id)
+        except stored.StoredRunMissing:
+            raise HTTPException(404, "no stored run with this ID") from None
+
+    @app.get("/api/stored-runs")
+    def stored_runs() -> list[dict[str, Any]]:
+        return stored.list_runs(manager.runs_dir)
+
+    @app.get("/api/stored-runs/{run_id}")
+    def stored_run(run_id: str) -> dict[str, Any]:
+        view: dict[str, Any] = stored_or_404(stored.view, run_id)
+        return view
+
+    @app.get("/api/stored-runs/{run_id}/report")
+    def stored_report(run_id: str) -> dict[str, Any]:
+        r, decision = stored_or_404(stored.report, run_id)
+        if run_id not in stored_extras:
+            stored_extras[run_id] = (enrich(r.sections, store) if store is not None
+                                     else empty("No record store is connected."))
+        return {"report_id": r.report_id, "run_id": r.run_id, "sections": r.sections,
+                "citation_checks": r.citation_checks,
+                "wording_violations": r.wording_violations,
+                "export_allowed": bool(decision.get("allowed")),
+                "export_message": decision.get("message"),
+                "markdown": render_markdown(r),
+                **stored_extras[run_id]}
+
+    @app.get("/api/stored-runs/{run_id}/export/{fmt}")
+    def stored_export(run_id: str, fmt: Literal["md", "pdf"]) -> FileResponse:
+        path = stored_or_404(stored.run_dir, run_id)
+        _, decision = stored_or_404(stored.report, run_id)
+        if not decision.get("allowed"):
+            raise HTTPException(409, decision.get("message") or "Export refused.")
+        file = path / f"report.{fmt}"
+        if not file.exists():
+            raise HTTPException(404, "export file missing")
+        media = "text/markdown" if fmt == "md" else "application/pdf"
+        return FileResponse(file, media_type=media, filename=f"gaptrace-{run_id}.{fmt}")
 
     return app
