@@ -161,12 +161,15 @@ and was compared with the last ANN run (R-01M8HQ0P08D1CX76DH2NS7YMDF). Both side
 by the same eval code from the stored verdict details (`scripts/e5_before_after.py`; data in
 `runs/eval/e5_before_after.json`).
 
-The exact run crashed on its last target, TH-G06 "before", on a client bug: a provider sent
-its error body as a JSON list. The bug is fixed in D-188, but that run is excluded as
-incomplete, as agreed, and eval-e5 was not run again. The open rows' date moved from
-2026-11-29 to 2026-12-07 because eval-e5 dates them today.
+**TH-G06 "before" was resumed after a provider error.** The eval-e5 run crashed on this
+target, its last, on a client bug: a provider sent its error body as a JSON list. The bug is
+a crash fix in D-188. With the fixed code and exact mode, that one target was then scored with
+exactly one `verify-gap` call (run R-01M98RQC2XWSYFH8X5SRNCQWW8, 2026-12-07; 1 LLM call sent,
+1 answered from the cache, no failure). It was not retried, and no other target and no
+eval-e5 run was repeated. The open rows' date moved from 2026-11-29 to 2026-12-07 because
+eval-e5 dates them today.
 
-**n is tiny (18 headline runs, 9 of them "after" runs) and no row is HUMAN_VERIFIED (7 of 13
+**n is tiny (19 headline runs, 9 of them "after" runs) and no row is HUMAN_VERIFIED (7 of 13
 rows are AI_DRAFTED). These numbers cannot show that one method is better.**
 
 | Row | Run | Gold | E5 ANN (before) | E5 exact (after) | Conditions before → after | Closing paper in top 20, before → after |
@@ -192,49 +195,48 @@ rows are AI_DRAFTED). These numbers cannot show that one method is better.**
 | TH-G05 | after | PARTIALLY_ADDRESSED | UNDETERMINED | **OPEN** | U, U → UNMET, UNMET | no → no |
 | TH-G05 | before | OPEN | UNDETERMINED | UNDETERMINED | U, UNMET → same | - |
 | TH-G06 | after | PARTIALLY_ADDRESSED | UNDETERMINED | UNDETERMINED | U, U → same | no → no |
-| TH-G06 | before | OPEN | UNDETERMINED | (incomplete, excluded) | - | - |
+| TH-G06 | before | OPEN | UNDETERMINED | UNDETERMINED (resumed after a provider error) | U, U → same | - |
 
 U = UNDETERMINED. Only TH-G05 "after" changed status. Its pool lost candidates on the ANN
 path (23 and 6 instead of 60), so one condition had only 6 passages and the gap was
 UNDETERMINED for coverage. With exact search both conditions had full coverage and were UNMET.
-TH-G06 "after" no longer has a coverage blocker (3 passages before), but its conditions stay
-UNDETERMINED because entailment is below PARTLY_MET.
+TH-G06 "after" and "before" no longer have a coverage blocker (3 and 2 passages before), but
+their conditions stay UNDETERMINED because entailment is below PARTLY_MET.
 
-| Headline metric (18 runs scored on both sides) | ANN (before) | Exact (after) |
+| Headline metric (19 runs) | ANN (before) | Exact (after) |
 | --- | --- | --- |
-| Coverage (decided / runs) | 8/18 (44%) | 9/18 (50%) |
+| Coverage (decided / runs) | 8/19 (42%) | 9/19 (47%) |
 | Accuracy on decided | 4/8 (50%) | 4/9 (44%) |
 | False closure | 0/0 (no CLOSED) | 0/0 (no CLOSED) |
-| False PARTIAL (over gold-OPEN runs) | 0/9 | 0/9 |
+| False PARTIAL (over gold-OPEN runs) | 0/10 | 0/10 |
 | B3 closing-paper recall@20 | 3/9 (33%) | 3/9 (33%) |
 | Quote verification | 0/0 (no quote cited) | 0/0 (no quote cited) |
 
-The ANN column matches the stored ANN run (19 runs: coverage 8/19, false PARTIAL 0/10)
-once TH-G06 "before" is removed.
+The ANN column recomputed from stored details equals the stored ANN run's own headline
+(19 runs, coverage 8/19, accuracy 4/8, false PARTIAL 0/10, recall@20 3/9).
 
 UNDETERMINED reason codes (per UNDETERMINED condition, headline runs):
 
 | Reason code | ANN (before) | Exact (after) |
 | --- | ---: | ---: |
-| entailment_below_partly | 13 | 13 |
-| no_supporting_evidence | 3 | 1 |
-| strength_not_applicable | 3 | 1 |
+| entailment_below_partly | 13 | 15 |
+| strength_not_applicable | 5 | 1 |
+| no_supporting_evidence | 4 | 1 |
 | coverage_full_text_papers:14<15 (HA-G10 before) | 1 | 1 |
+| coverage_passages:K-658895f9c01647fe:2<8 (TH-G06 before) | 1 | 0 |
 | coverage_passages:K-658895f9c01647fe:3<8 (TH-G06 after) | 1 | 0 |
 | coverage_passages:K-de3f276c95ab3506:6<8 (TH-G05 after) | 1 | 0 |
+| nli_only_no_extracted_evidence (TH-G06 before) | 1 | 0 |
 
-**Veto check (rule fixed before the run):**
+**Veto check (rule fixed before the run), on all 10 gold-OPEN runs:**
 - No false closure: none.
-- False PARTIAL above 0 of 10: 0 of 9; the tenth gold-OPEN run, TH-G06 "before", is
-  incomplete.
+- False PARTIAL above 0 of 10: 0 of 10.
 - A correct decided result became wrong: none. The four correct decided runs (HA-G09,
   SY-G12, TH-G02 and TH-G03 "before", all OPEN) are unchanged.
 
 The veto did not apply, so `exact` is the default (D-188) and `ann` stays available.
-Limits:
-- Accuracy on decided fell from 4/8 to 4/9. The newly decided TH-G05 "after" is OPEN
-  where gold says PARTIALLY_ADDRESSED.
-- TH-G06 "before" was not assessed in exact mode.
+Limit: accuracy on decided fell from 4/8 to 4/9. The newly decided TH-G05 "after" is OPEN
+where gold says PARTIALLY_ADDRESSED.
 
 ### Demo prebuilds and replays in exact mode (2026-12-07)
 

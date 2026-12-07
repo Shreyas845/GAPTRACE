@@ -315,7 +315,7 @@ Compare two eval-e5 runs from their stored verdict details (writes
 `runs/eval/e5_before_after.json`):
 
 ```powershell
-uv run python scripts/e5_before_after.py R-01M8HQ0P08D1CX76DH2NS7YMDF R-01M98MPQEG8ZDKGRY9P2H098D7
+uv run python scripts/e5_before_after.py R-01M8HQ0P08D1CX76DH2NS7YMDF R-01M98MPQEG8ZDKGRY9P2H098D7,R-01M98RQC2XWSYFH8X5SRNCQWW8
 ```
 
 A local Ollama model can serve private calls (idea text) after Groq; it is off by default.

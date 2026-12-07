@@ -3,13 +3,16 @@
 Both sides are scored by the same eval code (`eval.e5_eval`) from the stored verdict details:
 "before" is the detail eval-e5 run BEFORE_RUN reused or wrote (the latest complete detail with
 no `pool_search`, i.e. "ann", stored before that run's e5.json); "after" is the detail written
-by the exact-mode run AFTER_RUN. Runs with no complete detail on either side are excluded and
-listed. No LLM call and no network; dev gold is read only through `eval.e5_eval` (never
-data/gold/test). Writes `runs/eval/e5_before_after.json`.
+by the exact-mode run AFTER_RUN. AFTER_RUN may list several run IDs separated by commas: the
+eval-e5 run, then any single-target run that resumed a target the eval run left incomplete
+(the latest complete detail among them is used). Runs with no complete detail on either side
+are excluded and listed. No LLM call and no network; dev gold is read only through
+`eval.e5_eval` (never data/gold/test). Writes `runs/eval/e5_before_after.json`.
 
     uv run python scripts/e5_before_after.py BEFORE_RUN AFTER_RUN
 
-(2026-12-07: BEFORE_RUN R-01M8HQ0P08D1CX76DH2NS7YMDF, AFTER_RUN R-01M98MPQEG8ZDKGRY9P2H098D7.)
+(2026-12-07: BEFORE_RUN R-01M8HQ0P08D1CX76DH2NS7YMDF, AFTER_RUN R-01M98MPQEG8ZDKGRY9P2H098D7
+plus the verify-gap run that resumed TH-G06 "before" after a provider error.)
 """
 
 from __future__ import annotations
@@ -38,7 +41,7 @@ from eval.e5_eval import (
 )
 
 
-def pick(engine: Any, row_id: str, as_of: date, *, run_id: str | None,
+def pick(engine: Any, row_id: str, as_of: date, *, run_ids: set[str],
          until: datetime | None) -> dict[str, Any] | None:
     with Session(engine) as session:
         rows = session.scalars(select(VerdictDetailRow).where(
@@ -50,7 +53,7 @@ def pick(engine: Any, row_id: str, as_of: date, *, run_id: str | None,
         d = dict(r.details)
         if d.get("incomplete"):
             continue
-        if run_id is not None and r.run_id == run_id:
+        if r.run_id in run_ids:
             found = d
         if until is not None and d.get("pool_search", "ann") == "ann" and r.created_at <= until:
             found = d
@@ -104,8 +107,8 @@ def main(before_id: str, after_id: str) -> None:
     for t in targets:
         ids = closing_paper_ids(engine, t.closing) if t.closing else set()
         tb = replace(t, as_of=before_as_of.get((t.row_id, t.kind), t.as_of))
-        db = pick(engine, t.row_id, tb.as_of, run_id=None, until=until)
-        da = pick(engine, t.row_id, t.as_of, run_id=after_id, until=None)
+        db = pick(engine, t.row_id, tb.as_of, run_ids=set(), until=until)
+        da = pick(engine, t.row_id, t.as_of, run_ids=set(after_id.split(",")), until=None)
         if db is None or da is None:
             excluded.append(f"{t.row_id} {t.kind} ({'no before' if db is None else ''}"
                             f"{'no complete after' if da is None else ''})")
@@ -117,7 +120,8 @@ def main(before_id: str, after_id: str) -> None:
              "conditions_before": b.condition_states, "conditions_after": a.condition_states,
              "recall20_before": b.recall20, "recall20_after": a.recall20,
              "quotes_before": b.quotes, "quotes_after": a.quotes,
-             "pool_before": b.details.get("pool_id"), "pool_after": a.details.get("pool_id")}
+             "pool_before": b.details.get("pool_id"), "pool_after": a.details.get("pool_id"),
+             "pool_search_after": a.details.get("pool_search")}
             for b, a in pairs]
     out = {"before_run": before_id, "after_run": after_id, "excluded": excluded, "rows": rows,
            "before": summary([b for b, _ in pairs]), "after": summary([a for _, a in pairs]),
