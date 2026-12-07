@@ -1571,7 +1571,7 @@ def eval_e6(
     C2). Each idea is run end to end (pools and LLM answers are cached); gold is read only
     in eval/. Prints n/N with HUMAN_VERIFIED counts; no significance is claimed."""
     from contracts import GapObject, PaperRole
-    from eval.e6_eval import e6_metrics, eval_ideas, fill_from_run
+    from eval.e6_eval import e6_metrics, eval_ideas, fill_from_run, run_paper_ids
 
     settings = get_settings()
     configure_logging(console=False, secrets=settings.all_secrets())
@@ -1604,13 +1604,15 @@ def eval_e6(
                                        echo=lambda m: typer.echo(m, err=True))
                 run_dir, run_id = outcome.run_dir, outcome.run_id
             records: list[Any] = []
-            for name, cls in (("PaperRecord", PaperRecord), ("GapObject", GapObject),
-                              ("PaperRole", PaperRole)):
+            for name, cls in (("GapObject", GapObject), ("PaperRole", PaperRole)):
                 path = run_dir / "contracts" / f"{name}.json"
                 if path.exists():
                     records += [cls.model_validate(o)
                                 for o in json.loads(path.read_text(encoding="utf-8"))]
             details = json.loads((run_dir / "details.json").read_text(encoding="utf-8"))
+            with Session(engine) as session:  # run folders hold no PaperRecords (D-184)
+                records += repository.load_in(session, PaperRecord, "paper_id",
+                                              sorted(run_paper_ids(records, details)))
             fill_from_run(res, run_id, records, details)
         except (CallBudgetExhausted, NoProviderAvailable, OSError) as exc:
             res.failure = f"{type(exc).__name__}: {exc}"[:200]
@@ -1619,6 +1621,8 @@ def eval_e6(
                    f"known {res.known_paper or res.target_source}: in snapshot "
                    f"{res.known_in_snapshot}, among candidates {res.known_in_candidates}, "
                    f"named {res.anticipation_hit}, gap link {res.gap_link_hit}"
+                   + (f"; {len(res.missing_papers)} referenced papers not in the store"
+                      if res.missing_papers else "")
                    + (f"; FAILED {res.failure}" if res.failure else ""))
     typer.echo("| Metric | n/N |")
     typer.echo("| --- | --- |")

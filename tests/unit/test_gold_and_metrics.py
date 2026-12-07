@@ -97,6 +97,17 @@ def test_ideas_are_validated(tmp_path: Path) -> None:
     assert "anticipating_paper_id" in errors["I3"]
 
 
+def test_partially_anticipated_ideas_are_valid_with_or_without_a_paper(tmp_path: Path) -> None:
+    """D-184: PARTIALLY_ANTICIPATED is an idea type; its anticipating paper is optional."""
+    text = '"One sentence here. Two sentences here. Three sentences here."'
+    rows = [f"P1,Tester,scm,{text},PARTIALLY_ANTICIPATED,,,note",
+            f"P2,Tester,scm,{text},PARTIALLY_ANTICIPATED,arXiv:1803.08475,,note",
+            f"P3,Tester,scm,{text},PARTLY,,,note"]
+    result = load_ideas(write(tmp_path, "ideas_tester.csv", IDEA_HEADER, *rows))
+    assert [i.idea_id for i in result.valid] == ["P1", "P2"]
+    assert "PARTIALLY_ANTICIPATED" in result.invalid[0].errors[0]
+
+
 def test_refuses_to_read_the_sealed_test_set(tmp_path: Path) -> None:
     sealed = tmp_path / "data" / "gold" / "test"
     sealed.mkdir(parents=True)

@@ -57,3 +57,44 @@ def test_an_e6_extraction_failure_makes_the_idea_incomplete_not_a_miss() -> None
     assert res.failure and "E6 extraction failed" in res.failure
     m = e6_metrics([res])
     assert m["anticipation_recall"] == (0, 0) and m["incomplete_runs"] == (1, 1)
+
+
+def test_papers_referenced_by_a_run_are_listed_and_missing_ones_reported() -> None:
+    """D-184: run folders hold no PaperRecords. Scoring without them must not pass silently
+    as a miss: the referenced papers are listed, and those without a record are reported."""
+    from contracts import PaperRole
+    from eval.e6_eval import run_paper_ids
+    from tests.factories import make_gap_object, make_paper_role
+
+    known = make_paper(arxiv_id="2305.14314")
+    role = make_paper_role().model_copy(update={"paper_id": known.paper_id, "role": "COMPETITOR"})
+    gap = make_gap_object().model_copy(update={"source_paper_ids": ["P-gapsource"]})
+    details: list[dict[str, Any]] = [
+        {"engine": "e6_align", "claim_id": "c1", "label": "PARTIALLY_ANTICIPATED",
+         "anticipating_paper_ids": [known.paper_id],
+         "alignment": {"label": "NONE_FOUND", "gap_ids": []}}]
+    assert isinstance(role, PaperRole)
+    assert run_paper_ids([role, gap], details) == {known.paper_id, "P-gapsource"}
+    res = E6IdeaResult("TH-I04", "ANTICIPATED", known_paper="arxiv:2305.14314")
+    fill_from_run(res, "R-1", [role, gap], details)  # no PaperRecords: nothing can be named
+    assert res.missing_papers == sorted({known.paper_id, "P-gapsource"})
+    full = E6IdeaResult("TH-I04", "ANTICIPATED", known_paper="arxiv:2305.14314")
+    fill_from_run(full, "R-1", [role, gap, known], details)
+    assert full.known_in_candidates and full.anticipation_hit
+    assert full.missing_papers == ["P-gapsource"]
+
+
+def test_only_anticipated_and_gap_targeting_ideas_are_in_scope(tmp_path: Any) -> None:
+    """D-184: a PARTIALLY_ANTICIPATED idea is not in the E6 eval scope, so eval-e6 never runs
+    it (TH-I03 was started by mistake when this filter let other types through)."""
+    from eval.e6_eval import eval_ideas
+
+    header = "idea_id,labeler,domain,idea_text,idea_type,anticipating_paper_id,target_row_id,notes"
+    text = '"One sentence here. Two sentences here. Three sentences here."'
+    (tmp_path / "ideas_tester.csv").write_text("\n".join([
+        header,
+        f"A1,Tester,nlp,{text},ANTICIPATED,arXiv:2305.14314,,n",
+        f"P1,Tester,scm,{text},PARTIALLY_ANTICIPATED,,,n",
+        f"P2,Tester,scm,{text},PARTIALLY_ANTICIPATED,arXiv:1803.08475,,n",
+        f"G1,Tester,nlp,{text},GAP_TARGETING,,,n"]) + "\n", encoding="utf-8")
+    assert [r.idea_id for r in eval_ideas(tmp_path)] == ["A1"]

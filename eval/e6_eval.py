@@ -46,6 +46,7 @@ class E6IdeaResult:
     aligned_sources: list[str] = field(default_factory=list)          # refs of aligned gaps
     known_in_snapshot: bool | None = None
     known_in_candidates: bool | None = None
+    missing_papers: list[str] = field(default_factory=list)  # referenced, but no PaperRecord
 
     @property
     def anticipation_hit(self) -> bool:
@@ -92,9 +93,9 @@ def eval_ideas(directory: Path) -> list[E6IdeaResult]:
     sources = {r.row_id: str(r.source_paper) for r in load_gap_rows(directory).valid}
     out = []
     for idea in load_ideas(directory).valid:
-        if idea.idea_type == "ANTICIPATED" and idea.anticipating_paper is None:
-            continue
-        if idea.idea_type == "GAP_TARGETING" and not idea.target_row_id:
+        anticipated = idea.idea_type == "ANTICIPATED" and idea.anticipating_paper is not None
+        targeting = idea.idea_type == "GAP_TARGETING" and bool(idea.target_row_id)
+        if not (anticipated or targeting):  # other types (PARTIALLY_ANTICIPATED, D-184) are out
             continue
         out.append(E6IdeaResult(
             idea_id=idea.idea_id, idea_type=idea.idea_type,
@@ -105,6 +106,18 @@ def eval_ideas(directory: Path) -> list[E6IdeaResult]:
     return out
 
 
+def run_paper_ids(records: Sequence[BaseContract], details: Sequence[dict[str, Any]]
+                  ) -> set[str]:
+    """Every paper a run's E6 scoring refers to: COMPETITOR roles, gap sources and
+    anticipating papers. Run folders do not store PaperRecords, so the caller loads these
+    from the store (D-184)."""
+    ids = {r.paper_id for r in records if isinstance(r, PaperRole)}
+    ids |= {pid for r in records if isinstance(r, GapObject) for pid in r.source_paper_ids}
+    ids |= {pid for d in details if d.get("engine") == "e6_align"
+            for pid in d.get("anticipating_paper_ids", [])}
+    return ids
+
+
 def fill_from_run(result: E6IdeaResult, run_id: str, records: Sequence[BaseContract],
                   details: Sequence[dict[str, Any]]) -> None:
     """Copy one run's E6 labels, named papers and aligned gap sources into the result."""
@@ -113,6 +126,7 @@ def fill_from_run(result: E6IdeaResult, run_id: str, records: Sequence[BaseContr
     competitors = {r.paper_id for r in records
                    if isinstance(r, PaperRole) and getattr(r.role, "value", r.role) == "COMPETITOR"}
     result.run_id = run_id
+    result.missing_papers = sorted(run_paper_ids(records, details) - set(papers))
     for d in details:
         if d.get("engine") != "e6_align":
             continue

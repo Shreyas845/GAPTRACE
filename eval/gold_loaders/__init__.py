@@ -24,7 +24,7 @@ IDEA_COLUMNS = ["idea_id", "labeler", "domain", "idea_text", "idea_type",
                 "anticipating_paper_id", "target_row_id", "notes"]
 GAP_TYPES = {"EXPLICIT", "IMPLICIT"}
 STATUS_GUESSES = {"OPEN", "PARTIALLY_ADDRESSED", "CLOSED", "UNSURE"}
-IDEA_TYPES = {"ANTICIPATED", "GAP_TARGETING"}
+IDEA_TYPES = {"ANTICIPATED", "PARTIALLY_ANTICIPATED", "GAP_TARGETING"}  # D-184
 NONE_FOUND = "NONE_FOUND"
 
 
@@ -217,7 +217,8 @@ def _idea(row: dict[str, str], errors: list[str]) -> IdeaRow | None:
     if row["domain"] and domain is None:
         errors.append(f"domain {row['domain']!r} is neither scm nor nlp")
     if row["idea_type"] and row["idea_type"] not in IDEA_TYPES:
-        errors.append(f"idea_type {row['idea_type']!r} must be ANTICIPATED or GAP_TARGETING")
+        errors.append(f"idea_type {row['idea_type']!r} must be ANTICIPATED, "
+                      "PARTIALLY_ANTICIPATED or GAP_TARGETING")
     sentences = count_sentences(row["idea_text"])
     if row["idea_text"] and not 3 <= sentences <= 5:
         errors.append(f"idea_text must be 3 to 5 sentences (found {sentences})")
