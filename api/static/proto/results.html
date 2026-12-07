@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GapTrace · Results</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="results.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to results</a>
+
+<header class="topbar">
+  <div class="wrap topbar-in">
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18h6M15 18h6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><circle cx="12" cy="18" r="2.6" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 15.4V5M8 8l4-4 4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span class="brand-name">GapTrace</span>
+    </div>
+    <div class="runmeta" id="runmeta" aria-label="Run details"></div>
+  </div>
+</header>
+
+<main id="main" class="wrap" aria-busy="true">
+  <section class="idea" id="idea" aria-labelledby="idea-h">
+    <p class="eyebrow" id="idea-h">Idea</p>
+    <div class="sk sk-lines"><i></i><i></i><i style="width:60%"></i></div>
+  </section>
+
+  <section class="card ant" id="anticipation" aria-labelledby="ant-h">
+    <header class="card-h">
+      <h2 id="ant-h">Anticipation</h2>
+      <p class="card-note">Does earlier work already do what each claim says? Labels come from versioned rules over verified quotes.</p>
+    </header>
+    <div class="sk sk-block"></div>
+  </section>
+
+  <section class="card tl" id="timeline" aria-labelledby="tl-h">
+    <header class="card-h tl-h">
+      <div>
+        <h2 id="tl-h">Gap timeline</h2>
+        <p class="card-note" id="tl-note">Each gap, from the date its source paper stated it to its verdict at the as-of date. Select a gap to see its evidence.</p>
+      </div>
+      <div class="filters" id="filters" role="group" aria-label="Show gaps by status"></div>
+    </header>
+    <div class="sk sk-block tall"></div>
+  </section>
+
+  <div class="row2">
+    <section class="card feas" id="feasibility" aria-labelledby="feas-h">
+      <header class="card-h">
+        <h2 id="feas-h">Feasibility <span class="advisory">Advisory</span></h2>
+        <p class="card-note">Facts are measured on this laptop or quoted from a paper. Hypotheses are labelled and are not findings. No feasibility score is computed.</p>
+      </header>
+      <div class="sk sk-block"></div>
+    </section>
+
+    <section class="card limits" id="limits" aria-labelledby="lim-h">
+      <header class="card-h">
+        <h2 id="lim-h">Limits and undetermined results</h2>
+        <p class="card-note">Where the evidence or the search was not enough to decide. These are results, not errors.</p>
+      </header>
+      <div class="sk sk-block"></div>
+    </section>
+  </div>
+
+  <footer class="runfoot" id="runfoot"></footer>
+</main>
+
+<div class="scrim" id="scrim" hidden></div>
+<aside class="drawer" id="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-h" hidden tabindex="-1">
+  <div class="drawer-in" id="drawer-body"></div>
+</aside>
+
+<div class="failure" id="failure" hidden role="alert"></div>
+
+<script type="module" src="results.js"></script>
+</body>
+</html>

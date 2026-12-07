@@ -1,0 +1,93 @@
+/* GapTrace design system (docs/UI_DESIGN.md). Local fonts only: nothing is fetched. */
+:root {
+  color-scheme: light dark;
+
+  /* type */
+  --font-ui: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  --font-label: "Bahnschrift", "Segoe UI Variable Small", "Segoe UI", system-ui, sans-serif;
+  --font-quote: "Cambria", "Georgia", "Times New Roman", serif;
+  --font-mono: "Consolas", "Cascadia Mono", ui-monospace, monospace;
+  --t-12: 0.75rem; --t-14: 0.875rem; --t-16: 1rem; --t-20: 1.25rem;
+  --t-25: 1.5625rem; --t-31: 1.9375rem; --t-39: 2.4375rem;
+
+  /* spacing (4 px base) */
+  --s-1: 4px; --s-2: 8px; --s-3: 12px; --s-4: 16px; --s-6: 24px;
+  --s-8: 32px; --s-12: 48px; --s-16: 64px;
+  --radius: 10px; --radius-sm: 6px;
+
+  /* motion */
+  --ease: cubic-bezier(.2, .7, .2, 1);
+  --t-fast: 160ms; --t-drawer: 280ms; --t-draw: 600ms;
+
+  /* light: warm paper and ink */
+  --bg: #f7f5f0;
+  --surface: #fffdf9;
+  --surface-2: #f0ece4;
+  --line: #e2ddd2;
+  --line-strong: #cdc6b8;
+  --ink: #1c1b19;
+  --ink-2: #4a4740;
+  --muted: #6f6a60;
+  --accent: #4f46e5;
+  --accent-ink: #ffffff;
+  --accent-soft: #e9e7fd;
+  --focus: #4f46e5;
+  --shadow: 0 1px 2px rgba(40, 30, 10, .06), 0 8px 24px rgba(40, 30, 10, .06);
+  --scrim: rgba(28, 27, 25, .28);
+
+  /* gap status */
+  --open: #b45309;      --open-soft: #fbecd8;
+  --partial: #0e7490;   --partial-soft: #d7eff3;
+  --closed: #15803d;    --closed-soft: #dbf0e1;
+  --undet: #5b6473;     --undet-soft: #e7e9ee;
+  /* anticipation */
+  --anticipated: #be123c;   --anticipated-soft: #fbe1e6;
+  --part-ant: #c2410c;      --part-ant-soft: #fde6d8;
+  --none-found: #3f6212;    --none-found-soft: #e6efd6;
+  /* condition states */
+  --met: var(--closed); --partly: var(--partial); --unmet: var(--open);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #141517;
+    --surface: #1b1c1f;
+    --surface-2: #232428;
+    --line: #2d2f34;
+    --line-strong: #3d4047;
+    --ink: #f1eee7;
+    --ink-2: #c9c5bc;
+    --muted: #9b968c;
+    --accent: #8b87ff;
+    --accent-ink: #111;
+    --accent-soft: #2a2950;
+    --focus: #a5a2ff;
+    --shadow: 0 1px 2px rgba(0, 0, 0, .4), 0 10px 30px rgba(0, 0, 0, .35);
+    --scrim: rgba(0, 0, 0, .5);
+    --open: #f59e0b;      --open-soft: #3a2a12;
+    --partial: #22b8cf;   --partial-soft: #0f3038;
+    --closed: #4ade80;    --closed-soft: #123222;
+    --undet: #a3acba;     --undet-soft: #2a2e35;
+    --anticipated: #fb7185;   --anticipated-soft: #3d1a22;
+    --part-ant: #fb923c;      --part-ant-soft: #3a2316;
+    --none-found: #a3c75b;    --none-found-soft: #26301a;
+  }
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 400 var(--t-16)/1.55 var(--font-ui);
+  font-optical-sizing: auto;
+}
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 4px; }
+button { font: inherit; color: inherit; }
+.ico { width: 1em; height: 1em; vertical-align: -0.15em; flex: none; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 1ms !important; animation-delay: 0ms !important;
+    transition-duration: 1ms !important; transition-delay: 0ms !important; }
+}
