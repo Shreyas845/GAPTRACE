@@ -1,7 +1,7 @@
-// Live run screen: the pipeline strip (E1-E8 in run order), a plain status line and the job
-// log. It polls GET /api/runs/{id}, so a reload reconnects to the same job. Stage counts come
-// only from the finished run's report; while the run is going they are not known, and the
-// screen says so instead of showing a number.
+// Live run screen: the pipeline strip (E1-E8 in run order), the "Now" card and a keyed live
+// feed. It polls GET /api/runs/{id}, so a reload reconnects to the same job. Numbers come only
+// from the run's own report: for a live run when it is ready, for a stored replay once the
+// step that produced each number is done. Nothing is estimated.
 import * as api from "./api.js";
 import { $, fmtElapsed, fmtNum, failure, plural, reduced, section, setHeader } from "./ui.js";
 import { esc, icon } from "./vocab.js";
@@ -17,10 +17,34 @@ const NODES = [
   { e: "E8", name: "Report", steps: ["e8_report"] },
 ];
 
+// What each step does, in plain words (shown in the "Now" card while it runs).
+const PLAIN = {
+  e1_idea: "Turning the idea into claims and search queries.",
+  e2_discover: "Searching the corpus snapshot for papers related to the idea.",
+  e4_extract: "Reading those papers and extracting quotes, each checked against the source text.",
+  e5_form: "Finding gaps the papers state and freezing the conditions that would close them.",
+  e2_closure: "Collecting later papers that could close each gap.",
+  e4_closure: "Extracting quotes from those later papers.",
+  e5_verify: "Checking each gap's conditions against the quotes with fixed rules.",
+  e3_landscape: "Describing the snapshot: papers by year and by role.",
+  e6_align: "Comparing each claim of the idea with the closest earlier work.",
+  e7_feasibility: "Listing measured facts and sourced figures for feasibility.",
+  e8_report: "Writing the report and checking whether it may be exported.",
+};
+
+// The four counters and the step after which the run's own data holds each number.
+const COUNTERS = [
+  { k: "found", label: "Papers found", after: "e2_discover" },
+  { k: "read", label: "Papers read", after: "e4_extract" },
+  { k: "quotes", label: "Quotes verified", after: "e8_report" },
+  { k: "gaps", label: "Gaps checked", after: "e5_verify" },
+];
+
 let timer = 0, flow = null, alive = false;
 
 export function leaveLive() {
   alive = false;
+  document.body.classList.remove("on-live");
   clearTimeout(timer);
   flow?.stop();
   flow = null;
@@ -50,6 +74,23 @@ function countsFrom(report) {
   };
 }
 
+/** The four "Now" counters from the report (the run's own data). */
+function countersFrom(report) {
+  const land = section(report, "Landscape")[0] || {};
+  const cov = land.coverage || {};
+  const gaps = section(report, "Gap verdicts");
+  const checks = report.citation_checks || [];
+  const read = cov.documents_with_full_text != null || cov.documents_abstract_only != null
+    ? (cov.documents_with_full_text ?? 0) + (cov.documents_abstract_only ?? 0) : null;
+  const decided = gaps.filter((g) => g.status).length;
+  return {
+    found: cov.papers != null ? { v: fmtNum(cov.papers) } : null,
+    read: read != null ? { v: fmtNum(read) } : null,
+    quotes: { v: fmtNum(checks.filter((c) => c.quote_verified).length), of: checks.length },
+    gaps: { v: fmtNum(decided), of: decided < gaps.length ? gaps.length : null },
+  };
+}
+
 function nodeState(node, job) {
   const done = node.steps.filter((s) => job.steps_done.includes(s)).length;
   if (done === node.steps.length) return "done";
@@ -57,9 +98,15 @@ function nodeState(node, job) {
   return done ? "active" : "todo";
 }
 
+const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+
+/** Lines that say nothing about the run (none are sent today) never become feed rows. */
+const quiet = (line) => /no event in the run log/i.test(line);
+
 export async function renderLive(main, jobId) {
   leaveLive();
   alive = true;
+  document.body.classList.add("on-live");
   setHeader();
   main.innerHTML = `
     <section class="live wrap" aria-labelledby="live-h">
@@ -68,31 +115,49 @@ export async function renderLive(main, jobId) {
         <h1 id="live-h" class="status-line" aria-live="polite">Connecting to the run…</h1>
         <p class="live-sub" id="live-sub"></p>
       </div>
-      <div class="card strip-card">
-        <div class="strip" id="strip">
-          <canvas class="flow" id="flow" aria-hidden="true"></canvas>
-          <ol class="nodes" id="nodes">${NODES.map((n, i) => `
-            <li class="node todo" data-i="${i}">
-              <span class="pip"><span class="pip-in"></span></span>
-              <span class="n-e">${n.e}</span>
-              <span class="n-name">${esc(n.name)}</span>
-              <span class="n-count" data-e="${n.e}"><span class="unk">count pending</span></span>
-              ${n.steps.length > 1 ? `<span class="n-sub" aria-hidden="true">${n.steps.map((s) => `<i data-s="${s}"></i>`).join("")}</span>` : ""}
-            </li>`).join("")}</ol>
+      <div class="live-grid">
+        <div class="live-main">
+          <div class="card strip-card">
+            <div class="strip" id="strip">
+              <canvas class="flow" id="flow" aria-hidden="true"></canvas>
+              <ol class="nodes" id="nodes">${NODES.map((n, i) => `
+                <li class="node todo" data-i="${i}">
+                  <span class="pip"><span class="pip-in"></span></span>
+                  <span class="n-e">${n.e}</span>
+                  <span class="n-name">${esc(n.name)}</span>
+                  <span class="n-count" data-e="${n.e}"></span>
+                  ${n.steps.length > 1 ? `<span class="n-sub" aria-hidden="true">${n.steps.map((s) => `<i data-s="${s}"></i>`).join("")}</span>` : ""}
+                </li>`).join("")}</ol>
+            </div>
+          </div>
+          <div class="live-actions" id="live-actions">
+            <a class="primary big" id="open-results" aria-disabled="true">Open the results ${icon("arrow")}</a>
+            <span class="chip exp" id="export-chip"><span>Export check runs at the end</span></span>
+          </div>
+          <section class="card feed-card" aria-labelledby="feed-h">
+            <h2 id="feed-h" class="h-sm">Live feed</h2>
+            <ol class="feed" id="feed" role="log" tabindex="0" aria-label="Run events, newest last">
+              <li class="feed-wait" data-k="wait"><time></time><span>Waiting for the first event…</span></li>
+            </ol>
+          </section>
         </div>
-        <p class="strip-note" id="strip-note">Counts come from the run's report and appear when it is ready; nothing is estimated.</p>
-      </div>
-      <div class="live-cols">
-        <section class="card feed-card" aria-labelledby="feed-h">
-          <h2 id="feed-h" class="h-sm">Live feed</h2>
-          <ol class="feed" id="feed" aria-live="polite"><li class="sk-line"></li><li class="sk-line"></li><li class="sk-line"></li></ol>
-        </section>
-        <div class="live-actions" id="live-actions"></div>
+        <aside class="card now-card" aria-labelledby="now-h">
+          <p class="eyebrow">Now</p>
+          <h2 id="now-h" class="now-step">Connecting…</h2>
+          <p class="now-what" id="now-what"></p>
+          <dl class="counters" id="counters">${COUNTERS.map((c) => `
+            <div class="ctr" data-k="${c.k}"><dt>${c.label}</dt><dd><span class="ctr-v unk">–</span><span class="ctr-of"></span></dd></div>`).join("")}</dl>
+          <p class="now-note" id="now-note"></p>
+        </aside>
       </div>
     </section>`;
 
   flow = new Flow($("#flow"), $("#nodes"));
-  let failures = 0, finishedOnce = false;
+  let failures = 0, finishedOnce = false, headerSig = "", stored = null;
+  const seen = [];                      // log lines already shown, in order (the feed's keys)
+  if (api.isStored(jobId)) {            // the stored run's own report, read-only (D-187)
+    api.report(jobId).then((r) => { stored = r; }).catch(() => { stored = null; });
+  }
 
   const poll = async () => {
     if (!alive) return;
@@ -115,7 +180,7 @@ export async function renderLive(main, jobId) {
         return;
       }
       failures++;
-      $("#live-sub").textContent = `Lost the connection to the local server; retrying (${failures})…`;
+      setText($("#live-sub"), `Lost the connection to the local server; retrying (${failures})…`);
       timer = setTimeout(poll, Math.min(8000, 1000 * 2 ** Math.min(failures, 3)));
       return;
     }
@@ -127,42 +192,98 @@ export async function renderLive(main, jobId) {
     if (job.status === "queued" || job.status === "running") timer = setTimeout(poll, api.isStored(jobId) ? 250 : 1000);
   };
 
+  /** Append only the log lines not shown yet. The job view returns its latest 40 lines, so
+   * the new ones are those after the longest overlap between what is shown and that window.
+   * Existing rows are never touched; nothing happens when nothing is new. */
+  function appendFeed(log) {
+    let m = Math.min(seen.length, log.length);
+    while (m > 0 && !log.slice(0, m).every((l, i) => l === seen[seen.length - m + i])) m--;
+    const fresh = log.slice(m);
+    if (!fresh.length) return;
+    seen.push(...fresh);
+    const rows = fresh.filter((l) => !quiet(l));
+    if (!rows.length) return;
+    const feed = $("#feed");
+    const atEnd = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 48;
+    const frag = document.createDocumentFragment();
+    rows.forEach((l) => {
+      const mm = /^(\d{4}-\d\d-\d\dT(\d\d:\d\d:\d\d))\S*\s(.*)$/s.exec(l);
+      const text = mm ? mm[3] : l;
+      const li = document.createElement("li");
+      li.className = "new";
+      li.innerHTML = `<time>${esc(mm ? mm[2] : "")}</time><span>${esc(text.replace(/^finished /, "Finished "))}</span>`;
+      frag.append(li);
+    });
+    feed.append(frag);                  // add first, then drop the placeholder: never empty
+    feed.querySelector(".feed-wait")?.remove();
+    if (atEnd) feed.scrollTo({ top: feed.scrollHeight, behavior: reduced() ? "auto" : "smooth" });
+  }
+
+  function setCounters(job) {
+    const vals = stored ? countersFrom(stored) : null;
+    COUNTERS.forEach((c) => {
+      const box = $(`.ctr[data-k="${c.k}"]`);
+      const item = vals?.[c.k];
+      const known = !!item && (job.status === "finished" || job.steps_done.includes(c.after));
+      const v = known ? item.v : "–";
+      const of = !known ? "" : c.k === "quotes" ? `of ${fmtNum(item.of)} cited`
+        : item.of != null ? `of ${fmtNum(item.of)}` : "";
+      const vEl = box.querySelector(".ctr-v");
+      if (vEl.textContent !== v) {
+        vEl.textContent = v;
+        vEl.classList.toggle("unk", !known);
+        vEl.title = known ? "" : "Not known yet";
+        if (known && !reduced()) vEl.classList.add("bump");
+      }
+      setText(box.querySelector(".ctr-of"), of);
+    });
+    setText($("#now-note"), stored
+      ? "Numbers are this run's own, each shown once the step that produced it is done."
+      : "Numbers come from the run's report and appear when it is ready; nothing is estimated.");
+  }
+
   function update(job) {
-    setHeader({ jobId, job, active: null });
+    const hs = `${job.status}|${job.mode}`;
+    if (hs !== headerSig) { headerSig = hs; setHeader({ jobId, job, active: null }); }
     const kind = job.mode === "stored" ? "Replay of a stored run · no engine call"
       : job.mode === "offline" ? "Offline re-run · cached answers, no network"
         : job.mode === "mock" ? "Mock run · never exported" : "Live run";
-    $("#live-kind").textContent = `${job.idea_id || "Typed idea"} · ${kind}`;
-    const line = {
+    setText($("#live-kind"), `${job.idea_id || "Typed idea"} · ${kind}`);
+    setText($("#live-h"), {
       queued: "Waiting for the previous run to finish…",
-      running: `Now: ${job.step_label || "starting"}`,
+      running: "Tracing the idea",
       finished: "Finished. The report is ready.",
       failed: "The run failed.",
       timed_out: "The run stopped at its time limit.",
-    }[job.status] || job.status;
-    $("#live-h").textContent = line;
+    }[job.status] || job.status);
     const done = job.steps_done.length, all = job.steps.length;
-    $("#live-sub").textContent = job.mode === "stored"
+    setText($("#live-sub"), job.mode === "stored"
       ? `${done} of ${all} steps · ${fmtElapsed(job.elapsed_s)} into the stored run · played faster than it ran`
-      : `${done} of ${all} steps done · ${fmtElapsed(job.elapsed_s)} elapsed`;
+      : `${done} of ${all} steps done · ${fmtElapsed(job.elapsed_s)} elapsed`);
     let frontier = 0;
     document.querySelectorAll("#nodes .node").forEach((li, i) => {
       const st = job.status === "finished" ? "done" : nodeState(NODES[i], job);
-      li.className = `node ${st}`;
+      const cls = `node ${st}`;
+      if (li.className !== cls) li.className = cls;
       li.querySelectorAll(".n-sub i").forEach((pip) => {
-        pip.className = job.steps_done.includes(pip.dataset.s) ? "on" : pip.dataset.s === job.step ? "now" : "";
+        const c = job.steps_done.includes(pip.dataset.s) ? "on" : pip.dataset.s === job.step ? "now" : "";
+        if (pip.className !== c) pip.className = c;
       });
       if (st !== "todo") frontier = i;
     });
     flow.setFrontier(job.status === "finished" ? NODES.length - 1 : frontier);
-    const feed = [...(job.log || [])].reverse().slice(0, 14);
-    $("#feed").innerHTML = feed.length ? feed.map((l) => {
-      const m = /^(\d{4}-\d\d-\d\dT(\d\d:\d\d:\d\d))\S*\s(.*)$/s.exec(l);
-      return `<li><time>${esc(m ? m[2] : "")}</time><span>${esc(m ? m[3] : l)}</span></li>`;
-    }).join("") : `<li class="muted">Waiting for the first step…</li>`;
-    if (job.status === "failed" || job.status === "timed_out") {
-      $("#live-actions").innerHTML = `<div class="card failcard" role="alert"><h2 class="h-sm">${job.status === "failed" ? "What went wrong" : "Time limit"}</h2>
-        <p>${esc(job.error || "No detail was recorded.")}</p><a class="primary" href="#/">${icon("arrow")} Back to start</a></div>`;
+    const step = job.status === "running" ? (job.step_label || "Starting") : job.status === "queued" ? "Waiting"
+      : job.status === "finished" ? "All steps done" : "Stopped";
+    setText($("#now-h"), step);
+    setText($("#now-what"), job.status === "running" ? (PLAIN[job.step] || "")
+      : job.status === "queued" ? "Another run is using the engine; this one starts when it ends."
+        : job.status === "finished" ? "The report and its export check are ready."
+          : (job.error || "No detail was recorded."));
+    appendFeed(job.log || []);
+    setCounters(job);
+    if ((job.status === "failed" || job.status === "timed_out") && !$("#live-fail")) {
+      $("#live-actions").innerHTML = `<a class="primary big" id="live-fail" href="#/">${icon("arrow")} Back to start</a>`;
+      $(".now-card").classList.add("failcard");
       flow.stop();
     }
   }
@@ -170,20 +291,26 @@ export async function renderLive(main, jobId) {
   async function finished(job) {
     let report;
     try { report = await api.report(jobId); } catch (err) {
-      $("#strip-note").textContent = `The report could not be loaded: ${err.message}`;
+      setText($("#now-note"), `The report could not be loaded: ${err.message}`);
       return;
     }
+    stored = report;
+    setCounters(job);
     const counts = countsFrom(report);
     document.querySelectorAll("#nodes .n-count").forEach((el) => {
       const c = counts[el.dataset.e];
-      el.innerHTML = c ? `${esc(c.text)}${c.sub ? `<span class="n-c2">${esc(c.sub)}</span>` : ""}` : `<span class="unk">no count</span>`;
+      el.innerHTML = c ? `${esc(c.text)}${c.sub ? `<span class="n-c2">${esc(c.sub)}</span>` : ""}` : "";
     });
     flow.setDensity(NODES.map((n) => counts[n.e]));
-    $("#strip-note").textContent = "Counts from this run's report. Dot density follows them on a log scale.";
-    $("#live-actions").innerHTML = `
-      <a class="primary big" id="open-results" href="#/results/${encodeURIComponent(jobId)}">Open the results ${icon("arrow")}</a>
-      <p class="export-line">${report.export_allowed ? `${icon("check")} ` : `${icon("warn")} `}${esc(report.export_message)}</p>`;
-    $("#open-results").focus({ preventScroll: true });
+    const btn = $("#open-results");
+    btn.href = `#/results/${encodeURIComponent(jobId)}`;
+    btn.removeAttribute("aria-disabled");
+    const chip = $("#export-chip");
+    chip.className = `chip exp ${report.export_allowed ? "ok" : "blocked"}`;
+    chip.title = report.export_message || "";
+    chip.innerHTML = `${report.export_allowed ? icon("check") : icon("warn")}<span>${report.export_allowed ? "Export allowed" : "Export blocked"}</span>`;
+    if (!report.export_allowed) chip.insertAdjacentHTML("afterend", `<p class="export-why">${esc(report.export_message)}</p>`);
+    btn.focus({ preventScroll: true });
     setHeader({ jobId, job, active: null });
   }
 

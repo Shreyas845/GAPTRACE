@@ -147,7 +147,7 @@ await p2.go(`${base}/#/run/${jobId}`);
 await sleep(1500);
 await p2.shot("live-1920x1080-midrun");
 await p2.close();
-await p.until(`!!document.querySelector('#open-results')`, 600000);
+await p.until(`!!document.querySelector('#open-results:not([aria-disabled])')`, 600000);
 await sleep(1200);
 await p.shot("live-1366x768-finished");
 const job = await p.js(`fetch("/api/runs/${jobId}").then(r=>r.json())`);

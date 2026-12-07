@@ -64,9 +64,9 @@ function playedJob(id, v) {
   const done = plan.filter((s) => s.at <= t);
   const next = plan.find((s) => s.at > t);
   const t0 = v.started_at ? Date.parse(v.started_at) : null;
-  const log = done.map((s) => (s.real_end != null && t0 != null
-    ? `${new Date(t0 + s.real_end * 1000).toISOString().replace(/\.\d+Z$/, "Z")} finished ${s.label}`
-    : `${s.label}: no event in the run log`));
+  // A stage with no logged event shows as done in the strip and adds no feed row.
+  const log = done.filter((s) => s.real_end != null && t0 != null)
+    .map((s) => `${new Date(t0 + s.real_end * 1000).toISOString().replace(/\.\d+Z$/, "Z")} finished ${s.label}`);
   const lastReal = [...done].reverse().find((s) => s.real_end != null);
   return {
     job_id: id, run_id: v.run_id, mode: "stored", status: next ? "running" : "finished",

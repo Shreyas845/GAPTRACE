@@ -1,6 +1,7 @@
 // Start screen: one idea box, the demo ideas (replay a stored run, or re-run offline from the
 // cache), and what the tool does and does not claim.
 import * as api from "./api.js";
+import { PaperMobile } from "./mobile.js";
 import { ParticleField } from "./particles.js";
 import { $, setHeader, toast } from "./ui.js";
 import { esc, icon } from "./vocab.js";
@@ -14,11 +15,13 @@ const DEMOS = [
   { id: "TH-I01", snapshot: "S-cf65e55767dd7a97" },
 ];
 
-let field = null;
+let field = null, mobile = null;
 
 export function leaveStart() {
   field?.destroy();
   field = null;
+  mobile?.destroy();
+  mobile = null;
   document.body.classList.remove("on-start");
 }
 
@@ -69,6 +72,16 @@ export async function renderStart(main) {
   field?.destroy();
   field = new ParticleField($("#field"), () => $("#hero-word").getBoundingClientRect());
   field.form("GapTrace", { drift: 700 });
+  mobile?.destroy();
+  // Keep clear of the drawn title (its dots, plus room for the cursor's push) and the content.
+  mobile = new PaperMobile(() => {
+    const w = field?.box, pad = 48;
+    if (w) $("#hero-word").dataset.drawn = [w.left, w.top, w.right, w.bottom].map(Math.round).join(",");  // read by the UI checks
+    const title = w ? { left: w.left - pad, right: w.right + pad, top: w.top - pad, bottom: w.bottom + pad, width: w.width + 2 * pad }
+      : $("#hero-word").getBoundingClientRect();
+    return [title, ...[".tagline", "#ask", "#stored", "#examples", ".claims"]
+      .map((s) => $(s)?.getBoundingClientRect()).filter(Boolean)];
+  });
 
   let cfg = {};
   try { cfg = await api.config(); } catch { /* the form still works with typed values */ }
@@ -92,6 +105,8 @@ export async function renderStart(main) {
     <a class="ex" href="#/stored/${esc(r.run_id)}" title="Run ${esc(r.run_id)}, as of ${esc(r.as_of)}">
       ${icon("replay")}<span>Replay <b>${esc(r.idea_id)}</b></span></a>`).join("")
     || `<span class="subtle">No stored run of a demo idea is on this machine.</span>`);
+
+  mobile?.layout();
 
   const busy = (on) => { document.querySelectorAll("#ask button, #examples button").forEach((b) => { b.disabled = on; }); };
 

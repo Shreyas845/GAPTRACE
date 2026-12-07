@@ -73,6 +73,12 @@ export class ParticleField {
         if (data[(Math.floor(y) * w + Math.floor(x)) * 4 + 3] > 128) pts.push([r.left + x, r.top + y]);
       }
     }
+    // the drawn word's extent (page layout code keeps other things clear of it)
+    if (pts.length) {
+      const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
+      this.box = { left: Math.min(...xs), right: Math.max(...xs), top: Math.min(...ys), bottom: Math.max(...ys) };
+      this.box.width = this.box.right - this.box.left;
+    }
     for (let i = pts.length - 1; i > 0; i--) { const j = (Math.random() * (i + 1)) | 0; [pts[i], pts[j]] = [pts[j], pts[i]]; }
     return pts.slice(0, this.n);
   }
