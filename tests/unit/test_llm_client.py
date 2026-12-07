@@ -227,3 +227,33 @@ def test_other_400s_name_their_code_without_the_body(tmp_path: Path) -> None:
             client.structured(MESSAGES, Answer, schema_version="s1")
     assert "HTTP 400 model_decommissioned" in str(exc.value)
     assert "secret-ish" not in str(exc.value) and len(server.requests) == 1
+
+
+def test_a_4xx_error_in_a_list_body_is_a_provider_failure_and_the_next_provider_answers(
+        tmp_path: Path) -> None:
+    """Google AI Studio can wrap its error object in a list; eval-e5 crashed on it with
+    AttributeError instead of falling back (2026-12-07)."""
+    bad = (400, [{"error": {"code": 400, "message": "secret-ish detail",
+                            "status": "INVALID_ARGUMENT"}}])
+    good = (200, chat_response(VALID))
+    with FakeOpenAIServer(lambda key, body: bad) as first, \
+            FakeOpenAIServer(lambda key, body: good) as second:
+        client = make_client(tmp_path, [provider("a", first.base_url, ["k1"]),
+                                        provider("b", second.base_url, ["k2"])])
+        result = client.structured(MESSAGES, Answer, schema_version="s1")
+    assert result.value.answer == "ok"
+    assert len(first.requests) == 1 and len(second.requests) == 1
+
+
+def test_an_empty_or_odd_list_error_body_names_no_code(tmp_path: Path) -> None:
+    bodies: list[list[object]] = [[], ["text"], [{"error": "plain"}]]
+    for odd in bodies:
+        def reply(key: str, body: dict[str, Any], odd: list[object] = odd
+                  ) -> tuple[int, Any]:
+            return 403, odd
+
+        with FakeOpenAIServer(reply) as server:
+            client = make_client(tmp_path, [provider("a", server.base_url, ["k1"])])
+            with pytest.raises(NoProviderAvailable) as exc:
+                client.structured(MESSAGES, Answer, schema_version="s1")
+        assert "HTTP 403" in str(exc.value)

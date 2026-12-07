@@ -1412,7 +1412,9 @@ def eval_e5(
                  if not d.get("incomplete") and d.get("rules_version") == RULES_VERSION
                  and d.get("thresholds_hash") == thresholds_hash(t)
                  and d.get("profile") == profile.value
-                 and d.get("condition_set") == (cs.set_id if cs else None)]
+                 and d.get("condition_set") == (cs.set_id if cs else None)
+                 # verdicts from before D-188 carry no pool_search: they used "ann"
+                 and d.get("pool_search", "ann") == settings.pool_search]
         if reuse:
             details = reuse[-1]
         else:
@@ -1433,6 +1435,7 @@ def eval_e5(
             hypothesis = B1_HYPOTHESIS.format(quote=p.gap.statement)
             top = pool_top_passages(engine, svc.embedder, reranker, pool_id, target.as_of,
                                     hypothesis, p.source, 10, exclude_source_versions=False,
+                                    search=settings.pool_search,
                                     query_instruction=settings.embedder_query_instruction)
             scores = nli.predict([(x.chunk.text, hypothesis) for x in top])
             rec.b1 = b1_status([(s.entailment, False) for s in scores], t)

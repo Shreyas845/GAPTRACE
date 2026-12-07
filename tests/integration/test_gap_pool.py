@@ -11,6 +11,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 from sqlalchemy import Engine, create_engine, select
@@ -271,7 +272,7 @@ def test_a_pool_document_chunked_under_another_record_of_the_paper_is_not_a_keye
                         .values(paper_id="P-otherrecordofw4"))
     try:
         found = pool_passages(world.engine, world.svc.embedder, MockReranker(), pool_id,
-                              POOL_AS_OF, [probe], source, 50)
+                              POOL_AS_OF, [probe], source, 50, search="exact")
     finally:
         with Session(world.engine) as session, session.begin():
             session.execute(update(ChunkRow).where(ChunkRow.document_id == doc)
@@ -337,14 +338,17 @@ def _closure_prompt(found: object, condition: object, source_title: str) -> str:
     return llm.messages[0]
 
 
-def test_a_stored_ranking_is_read_back_and_gives_byte_identical_prompts(world: World) -> None:
+@pytest.mark.parametrize("search", ["exact", "ann"])
+def test_a_stored_ranking_is_read_back_and_gives_byte_identical_prompts(
+        world: World, search: str) -> None:
     """D-186: the first E5 use of a pool stores each condition's ranking; a later run of the
     same pool, condition and date reads it (no embedder or reranker call), so the closure
-    prompt is byte-identical whatever else the corpus gained."""
+    prompt is byte-identical whatever else the corpus gained. Holds in both search modes
+    (D-188), each under its own ranking version."""
     from contracts.models import ClosureCondition, PaperRecord
     from core.db import repository
     from core.db.models import PoolRankingRow
-    from engines.e2_corpus.pool import RANKING_VERSION, pool_passages
+    from engines.e2_corpus.pool import RANKING_VERSIONS, pool_passages
 
     with Session(world.engine) as session:
         pool_id = session.scalar(select(GapPoolPaperRow.pool_id).where(
@@ -352,16 +356,17 @@ def test_a_stored_ranking_is_read_back_and_gives_byte_identical_prompts(world: W
         source = repository.load_in(session, PaperRecord, "paper_id", [W1])[0]
     assert pool_id
     cond = ClosureCondition(
-        condition_id="K-stored-rank", gap_id="G-stored-rank",
+        condition_id=f"K-stored-rank-{search}", gap_id="G-stored-rank",
         text="retrieval augmented generation with long contexts", required=True,
         review_state="FROZEN", frozen_at=datetime(2026, 11, 26, tzinfo=UTC), version=1,
         run_id="R-01TESTGAPPOOL0000000000000", created_at=datetime(2026, 11, 26, tzinfo=UTC),
         producer="test", is_mock=True)
     embedder, reranker = _NamedEmbedder(world.svc.embedder), _NamedReranker()
     first = pool_passages(world.engine, embedder, reranker, pool_id, POOL_AS_OF, [cond],
-                          source, 5, run_id="R-01TESTRANK0000000000000001", is_mock=True)
+                          source, 5, search=search,  # type: ignore[arg-type]
+                          run_id="R-01TESTRANK0000000000000001", is_mock=True)
     again = pool_passages(world.engine, _Refuses(), _Refuses(), pool_id,  # type: ignore[arg-type]
-                          POOL_AS_OF, [cond], source, 5,
+                          POOL_AS_OF, [cond], source, 5, search=search,  # type: ignore[arg-type]
                           run_id="R-01TESTRANK0000000000000002", is_mock=True)
     ranked = [(p.chunk.chunk_id, p.rerank) for p in first.by_condition[cond.condition_id]]
     assert ranked and ranked == [(p.chunk.chunk_id, p.rerank)
@@ -375,7 +380,7 @@ def test_a_stored_ranking_is_read_back_and_gives_byte_identical_prompts(world: W
     assert len(rows) == 1  # stored once, by the first run, then only read
     row = rows[0]
     assert row.run_id == "R-01TESTRANK0000000000000001" and row.is_mock
-    assert row.ranking_version == RANKING_VERSION and row.k == 5
+    assert row.ranking_version == RANKING_VERSIONS[search] and row.k == 5
     assert [r[0] for r in row.ranked] == [c for c, _ in ranked]
     assert [r[1] for r in row.ranked] == list(range(1, len(ranked) + 1))
     assert set(row.ranked[i][0] for i in range(len(ranked))) <= set(row.dense_ids)
@@ -400,7 +405,114 @@ def test_without_a_run_id_nothing_is_stored_or_read(world: World) -> None:
         version=1, run_id="R-01TESTGAPPOOL0000000000000",
         created_at=datetime(2026, 11, 26, tzinfo=UTC), producer="test", is_mock=True)
     found = pool_passages(world.engine, world.svc.embedder, MockReranker(), pool_id,
-                          POOL_AS_OF, [cond], source, 5)
+                          POOL_AS_OF, [cond], source, 5, search="exact")
     assert found.by_condition[cond.condition_id]
     with Session(world.engine) as session:
         assert len(session.scalars(select(PoolRankingRow.ranking_id)).all()) == before
+
+
+def _pool_and_source(world: World) -> tuple[str, Any]:
+    from contracts.models import PaperRecord
+    from core.db import repository
+
+    with Session(world.engine) as session:
+        pool_id = session.scalar(select(GapPoolPaperRow.pool_id).where(
+            GapPoolPaperRow.paper_id == W4, GapPoolPaperRow.selected.is_(True)).limit(1))
+        source = repository.load_in(session, PaperRecord, "paper_id", [W1])[0]
+    assert pool_id
+    return pool_id, source
+
+
+def test_exact_pool_search_returns_every_candidate_asked_for(world: World) -> None:
+    """D-188: in exact mode a condition gets DENSE_CANDIDATES dense candidates whenever the
+    pool has that many eligible chunks, and otherwise every eligible chunk."""
+    from contracts.models import ClosureCondition
+    from core.db.models import PoolRankingRow
+    from engines.e2_corpus.pool import DENSE_CANDIDATES, pool_passages
+
+    pool_id, source = _pool_and_source(world)
+    cond = ClosureCondition(
+        condition_id="K-exact-count", gap_id="G-exact-count",
+        text="retrieval augmented generation with long contexts", required=True,
+        review_state="FROZEN", frozen_at=datetime(2026, 11, 26, tzinfo=UTC), version=1,
+        run_id="R-01TESTGAPPOOL0000000000000", created_at=datetime(2026, 11, 26, tzinfo=UTC),
+        producer="test", is_mock=True)
+    found = pool_passages(world.engine, world.svc.embedder, MockReranker(), pool_id,
+                          POOL_AS_OF, [cond], source, 5, search="exact",
+                          run_id="R-01TESTRANK0000000000000003", is_mock=True)
+    eligible = _eligible_chunks(world, pool_id, source)
+    with Session(world.engine) as session:
+        row = session.scalars(select(PoolRankingRow).where(
+            PoolRankingRow.condition_id == cond.condition_id)).one()
+    assert len(row.dense_ids) == min(DENSE_CANDIDATES, len(eligible))
+    assert set(row.dense_ids) <= eligible
+    assert len(found.by_condition[cond.condition_id]) == min(5, len(eligible))
+
+
+def _eligible_chunks(world: World, pool_id: str, source: object) -> set[str]:
+    """The chunks pool_passages ranks: embedded chunks of the pool's usable documents."""
+    from engines.e2_corpus.chunking import CHUNKER_VERSION
+    from engines.e2_corpus.pool import pool_papers_as_of
+
+    papers = pool_papers_as_of(world.engine, pool_id, POOL_AS_OF)
+    docs = [p["document_id"] for p in papers
+            if p["paper_id"] != source.paper_id and p["document_id"]]  # type: ignore[attr-defined]
+    with Session(world.engine) as session:
+        return set(session.scalars(select(ChunkRow.chunk_id).where(
+            ChunkRow.document_id.in_(docs), ChunkRow.chunker_version == CHUNKER_VERSION,
+            ChunkRow.embedding.is_not(None))))
+
+
+def test_the_switch_restores_the_ann_query_and_exact_is_filter_first(world: World) -> None:
+    """D-188: with the planner pushed onto the HNSW index and ef_search = 1, the "ann" query
+    (the pre-D-188 SQL) is truncated after the index scan, as in docs/INDEX_FINDING.md; the
+    "exact" query filters first and returns every candidate asked for, in exact distance
+    order (ties by chunk ID)."""
+    import math
+
+    from sqlalchemy import text
+
+    from engines.e2_corpus.pool import _DENSE_SQL, dense_candidates
+
+    with Session(world.engine) as session:
+        rows = session.execute(select(ChunkRow.chunk_id, ChunkRow.embedding).where(
+            ChunkRow.embedding.is_not(None)).order_by(ChunkRow.chunk_id)).all()
+    assert len(rows) >= 6
+    ids = [r[0] for r in rows[::2]]  # a pool of every other chunk
+    vecs = {r[0]: [float(x) for x in r[1]] for r in rows}
+    query = world.svc.embedder.embed(["retrieval augmented generation"])[0]
+
+    def dist(cid: str) -> float:
+        v = vecs[cid]
+        dot = sum(a * b for a, b in zip(v, query, strict=True))
+        return 1 - dot / (math.sqrt(sum(a * a for a in v)) * math.sqrt(sum(b * b for b in query)))
+
+    n = len(ids)
+    with world.engine.connect() as conn:
+        conn.execute(text("SET enable_seqscan = off"))
+        conn.execute(text("SET enable_bitmapscan = off"))
+        conn.execute(text("SET enable_sort = off"))  # only the index can order the "ann" query
+        conn.execute(text("SET hnsw.ef_search = 1"))
+        ann = dense_candidates(conn, query, ids, n, "ann")
+        exact = dense_candidates(conn, query, ids, n, "exact")
+        plans = {}
+        for mode in ("ann", "exact"):
+            sql = _DENSE_SQL[mode].replace(":ids", "(" + ",".join(f"'{i}'" for i in ids) + ")")
+            plans[mode] = "\n".join(r[0] for r in conn.execute(
+                text("EXPLAIN " + sql.replace(":n", str(n))),
+                {"q": "[" + ",".join(f"{x:.7f}" for x in query) + "]"}).all())
+        conn.rollback()
+    assert "ix_chunks_embedding_hnsw" in plans["ann"]
+    assert "ix_chunks_embedding_hnsw" not in plans["exact"]
+    assert len(ann) < n  # truncated by the post-filter
+    assert len(exact) == n
+    assert set(exact) == set(ids)
+    d = [dist(c) for c in exact]
+    assert all(a <= b + 1e-6 for a, b in zip(d, d[1:], strict=False))  # exact distance order
+
+
+def test_an_unknown_pool_search_mode_is_refused(world: World) -> None:
+    from engines.e2_corpus.pool import dense_candidates
+
+    with world.engine.connect() as conn, pytest.raises(ValueError, match="pool search"):
+        dense_candidates(conn, [0.0], ["C-x"], 1, "fast")  # type: ignore[arg-type]

@@ -303,6 +303,21 @@ closure-pool building (the E6 metrics do not use gap statuses), and `--reuse IDE
 scores an earlier run folder. GPU calls from every process take turns on `.cache/gpu.lock`
 (D-182).
 
+Closure-pool passages use exact (filter-first) vector search by default (D-188). To use the
+pre-D-188 approximate query for the current session (stored rankings and eval-e5 verdict reuse
+are kept apart per mode):
+
+```powershell
+$env:GAPTRACE_POOL_SEARCH = "ann"
+```
+
+Compare two eval-e5 runs from their stored verdict details (writes
+`runs/eval/e5_before_after.json`):
+
+```powershell
+uv run python scripts/e5_before_after.py R-01M8HQ0P08D1CX76DH2NS7YMDF R-01M98MPQEG8ZDKGRY9P2H098D7
+```
+
 A local Ollama model can serve private calls (idea text) after Groq; it is off by default.
 To turn it on for the current session:
 

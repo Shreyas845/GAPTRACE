@@ -10,7 +10,8 @@ from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-Handler = Callable[[str, dict[str, Any]], tuple[int, dict[str, Any]]]
+# The reply body may be any JSON value (some providers send an error object in a list).
+Handler = Callable[[str, dict[str, Any]], tuple[int, Any]]
 
 
 def chat_response(content: str, total_tokens: int = 10) -> dict[str, Any]:

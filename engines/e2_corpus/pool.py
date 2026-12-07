@@ -28,9 +28,9 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, timedelta
-from typing import Any
+from typing import Any, Literal
 
-from sqlalchemy import Engine, bindparam, select, text
+from sqlalchemy import Connection, Engine, bindparam, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
@@ -463,11 +463,36 @@ class PoolPassages:
     excluded_source_versions: list[str]
 
 
-# How a pool's passages are ranked: the dense query as written below (it may take the HNSW
-# index path, docs/INDEX_FINDING.md), DENSE_CANDIDATES, then the cross-encoder sorted by
-# (-score, chunk_id). Any change to that method needs a new version, so stored rankings of the
-# old method are not reused (D-186).
-RANKING_VERSION = "pool-rank-1"
+# How a pool's passages are ranked: the dense query of the search mode, DENSE_CANDIDATES, then
+# the cross-encoder sorted by (-score, chunk_id). Any change to that method needs a new
+# version, so stored rankings of the old method are not reused (D-186).
+#   ann:   the query as before D-188. The planner may take the HNSW index path, which filters
+#          to the pool after the scan and can return far fewer than DENSE_CANDIDATES
+#          (docs/INDEX_FINDING.md).
+#   exact: the pool's chunks first (a materialised CTE the index cannot serve), then exact
+#          cosine distance, ties by chunk ID.
+PoolSearch = Literal["exact", "ann"]
+POOL_SEARCH_MODES: tuple[PoolSearch, ...] = ("exact", "ann")
+RANKING_VERSIONS: dict[str, str] = {"ann": "pool-rank-1", "exact": "pool-rank-2-exact"}
+RANKING_VERSION = RANKING_VERSIONS["ann"]
+_DENSE_SQL: dict[str, str] = {
+    "ann": ("SELECT chunk_id FROM chunks WHERE chunk_id IN :ids "
+            "ORDER BY embedding <=> CAST(:q AS vector) LIMIT :n"),
+    "exact": ("WITH pool AS MATERIALIZED (SELECT chunk_id, embedding FROM chunks "
+              "WHERE chunk_id IN :ids) "
+              "SELECT chunk_id FROM pool ORDER BY embedding <=> CAST(:q AS vector), chunk_id "
+              "LIMIT :n"),
+}
+
+
+def dense_candidates(conn: Connection, vec: Sequence[float], ids: Sequence[str], n: int,
+                     search: PoolSearch) -> list[str]:
+    """The `n` chunk IDs among `ids` nearest to `vec`, by the given search mode."""
+    if search not in _DENSE_SQL:
+        raise ValueError(f"pool search must be one of {POOL_SEARCH_MODES}, not {search!r}")
+    stmt = text(_DENSE_SQL[search]).bindparams(bindparam("ids", expanding=True))
+    return [r[0] for r in conn.execute(stmt, {
+        "q": "[" + ",".join(f"{x:.7f}" for x in vec) + "]", "ids": sorted(ids), "n": n}).all()]
 logger = get_logger("pool")
 
 
@@ -476,12 +501,13 @@ def _model_of(model: Any) -> str:
 
 
 def ranking_id(pool_id: str, condition: ClosureCondition, as_of: date, k: int, source_id: str,
-               embedder: Any, reranker: Any, query_instruction: str) -> str:
+               embedder: Any, reranker: Any, query_instruction: str,
+               search: PoolSearch) -> str:
     """The key of one stored ranking: everything the ranking depends on except the corpus,
     which a pool fixes (its papers are stored and append-only)."""
     parts = [pool_id, condition.condition_id,
              hashlib.sha256(condition.text.encode("utf-8")).hexdigest(), as_of.isoformat(), k,
-             source_id, RANKING_VERSION, _model_of(embedder), _model_of(reranker),
+             source_id, RANKING_VERSIONS[search], _model_of(embedder), _model_of(reranker),
              query_instruction]
     return "PR-" + hashlib.sha256(json.dumps(parts).encode("utf-8")).hexdigest()[:16]
 
@@ -503,15 +529,16 @@ def _store_ranking(engine: Engine, row: dict[str, Any]) -> None:
 
 def pool_passages(engine: Engine, embedder: Any, reranker: Reranker, pool_id: str,
                   as_of: date, conditions: Sequence[ClosureCondition], source: PaperRecord,
-                  k: int, *, query_instruction: str = "", run_id: str | None = None,
-                  is_mock: bool = False) -> PoolPassages:
+                  k: int, *, search: PoolSearch, query_instruction: str = "",
+                  run_id: str | None = None, is_mock: bool = False) -> PoolPassages:
     """The top `k` passages per condition among the pool's selected papers available at
     `as_of`: dense candidates from the stored embeddings, then the cross-encoder. Passages of
     the source paper and of its versions (same normalised title) are excluded (V2).
 
     With a `run_id` (E5 runs and replays), the ranking of each condition is stored the first
     time and read back afterwards, so later runs offer the same passages in the same order
-    (D-186). Without one (baselines B1/B2) nothing is stored or read."""
+    (D-186). Without one (baselines B1/B2) nothing is stored or read. `search` picks the
+    dense step (`exact` or `ann`, D-188); a stored ranking is only reused by the same mode."""
     stored = _stored(engine, pool_id)
     if stored is None:
         raise KeyError(pool_id)
@@ -538,7 +565,7 @@ def pool_passages(engine: Engine, embedder: Any, reranker: Reranker, pool_id: st
             by_condition[cond.condition_id] = []
             continue
         rid = ranking_id(pool_id, cond, as_of, k, source.paper_id, embedder, reranker,
-                         query_instruction) if run_id is not None else None
+                         query_instruction, search) if run_id is not None else None
         stored_row = _load_ranking(engine, rid) if rid is not None else None
         if stored_row is not None:
             ranked = [(cid, float(score)) for cid, _rank, score in stored_row.ranked]
@@ -548,21 +575,15 @@ def pool_passages(engine: Engine, embedder: Any, reranker: Reranker, pool_id: st
                                             f"in pool {pool_id} at {as_of}")
         else:
             vec = embedder.embed([query_instruction + cond.text])[0]
-            stmt = text(
-                "SELECT chunk_id FROM chunks WHERE chunk_id IN :ids "
-                "ORDER BY embedding <=> CAST(:q AS vector) LIMIT :n"
-            ).bindparams(bindparam("ids", expanding=True))
             with engine.connect() as conn:
-                dense = [r[0] for r in conn.execute(stmt, {
-                    "q": "[" + ",".join(f"{x:.7f}" for x in vec) + "]", "ids": sorted(chunks),
-                    "n": DENSE_CANDIDATES}).all()]
+                dense = dense_candidates(conn, vec, list(chunks), DENSE_CANDIDATES, search)
             scores = reranker.score(cond.text, [chunks[c].text for c in dense]) if dense else []
             ranked = [(cid, float(score)) for cid, score in sorted(
                 zip(dense, scores, strict=True), key=lambda x: (-x[1], x[0]))[:k]]
             if rid is not None and run_id is not None:
                 _store_ranking(engine, {
                     "ranking_id": rid, "pool_id": pool_id, "condition_id": cond.condition_id,
-                    "as_of": as_of, "k": k, "ranking_version": RANKING_VERSION,
+                    "as_of": as_of, "k": k, "ranking_version": RANKING_VERSIONS[search],
                     "embedder_model": _model_of(embedder),
                     "reranker_model": _model_of(reranker), "dense_ids": dense,
                     "ranked": [[cid, i + 1, score] for i, (cid, score) in enumerate(ranked)],
@@ -570,7 +591,7 @@ def pool_passages(engine: Engine, embedder: Any, reranker: Reranker, pool_id: st
         if rid is not None:
             log_event(logger, "pool_ranking", ranking_id=rid, pool_id=pool_id,
                       condition_id=cond.condition_id, as_of=as_of.isoformat(),
-                      reused=stored_row is not None, passages=len(ranked))
+                      search=search, reused=stored_row is not None, passages=len(ranked))
         out = []
         for cid, score in ranked:
             chunk = chunks[cid]
@@ -603,8 +624,8 @@ def pool_passages(engine: Engine, embedder: Any, reranker: Reranker, pool_id: st
 
 def pool_top_passages(engine: Engine, embedder: Any, reranker: Reranker, pool_id: str,
                       as_of: date, query: str, source: PaperRecord, k: int, *,
-                      exclude_source_versions: bool, query_instruction: str = ""
-                      ) -> list[PoolPassage]:
+                      exclude_source_versions: bool, search: PoolSearch,
+                      query_instruction: str = "") -> list[PoolPassage]:
     """The top `k` pool passages at `as_of` for one free-text query (baselines B1/B2).
     B1 keeps passages of the source paper's versions (`exclude_source_versions=False`)."""
     pseudo = ClosureCondition(
@@ -613,9 +634,9 @@ def pool_top_passages(engine: Engine, embedder: Any, reranker: Reranker, pool_id
         created_at=utc_now(), producer="e2_corpus@pool", is_mock=False)
     if exclude_source_versions:
         found = pool_passages(engine, embedder, reranker, pool_id, as_of, [pseudo], source, k,
-                              query_instruction=query_instruction)
+                              search=search, query_instruction=query_instruction)
         return found.by_condition["K-query"]
     nobody = source.model_copy(update={"paper_id": "P-none", "title": "\u0000"})
     found = pool_passages(engine, embedder, reranker, pool_id, as_of, [pseudo], nobody, k,
-                          query_instruction=query_instruction)
+                          search=search, query_instruction=query_instruction)
     return found.by_condition["K-query"]

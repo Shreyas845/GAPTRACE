@@ -115,10 +115,15 @@ class _InvalidJson(Exception):
 
 
 def _error_code(response: httpx.Response) -> str | None:
+    """The provider's error code, never its message. Google AI Studio's OpenAI-compatible
+    endpoint can send the error object inside a one-item list."""
     try:
-        error = response.json().get("error")
+        body = response.json()
     except ValueError:
         return None
+    if isinstance(body, list):
+        body = body[0] if body else None
+    error = body.get("error") if isinstance(body, dict) else None
     code = error.get("code") if isinstance(error, dict) else None
     return code if isinstance(code, str) and code.replace("_", "").isalnum() else None
 

@@ -7,7 +7,7 @@ import json
 import os
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -126,6 +126,9 @@ class Settings(BaseSettings):
     embed_batch_size: int = 64
     embedder_query_instruction: str = "Represent this sentence for searching relevant passages: "
     targeted_min_rerank_score: float = 0.0
+    # D-188: the dense step of closure-pool passages. "exact" filters to the pool first and
+    # ranks by exact distance; "ann" is the pre-D-188 query (HNSW may truncate it).
+    pool_search: Literal["exact", "ann"] = "exact"
 
     @property
     def depth(self) -> DepthProfile:

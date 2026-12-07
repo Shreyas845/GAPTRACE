@@ -1,6 +1,6 @@
 # Index finding: approximate vector search drops closure-pool candidates
 
-Status: measurement only, 2026-12-07. Nothing in retrieval was changed. Data:
+Status: sections 1 to 4 are the measurement (2026-12-07, before any change); section 5 is the change it led to (D-188). Data:
 `runs/eval/index_finding.json`, made by `scripts/index_finding.py` (embedder and reranker
 only; no LLM call; no verdict; nothing stored). Dev gold was read only to name each row's
 closing paper. `data/gold/test/` was not opened.
@@ -141,7 +141,7 @@ candidates. With `relaxed_order` the index scan keeps going until it has enough 
 pass the filter, so snapshot retrieval did not show the truncation seen in pools; its order
 is still approximate.
 
-## 4. Decision rule (to be applied by Shreyas; nothing applied)
+## 4. Decision rule (stated before the measurement; applied in section 5)
 
 Adopt exact search for closure pools only if, on the pools in section 2, exact search
 returns at least as many candidates as the ANN query in every pool, and finds the known
@@ -151,3 +151,115 @@ Measured inputs for that rule: exact returned at least as many candidates in all
 uses (more in 12), and found the closing paper in 4 pool uses against 3 for ANN. Retrieval
 stays as it is until the rule is applied and recorded in `docs/DECISIONS.md`. Snapshot
 retrieval is outside this rule.
+
+## 5. Applied: exact search for closure pools (D-188)
+
+The rule in section 4 was met, so exact (filter-first) search was added behind the setting
+`pool_search` (`GAPTRACE_POOL_SEARCH` = `exact` or `ann`; `ann` is the old query). Before
+making it the default, one eval-e5 run on dev used exact mode (R-01M98MPQEG8ZDKGRY9P2H098D7)
+and was compared with the last ANN run (R-01M8HQ0P08D1CX76DH2NS7YMDF). Both sides are scored
+by the same eval code from the stored verdict details (`scripts/e5_before_after.py`; data in
+`runs/eval/e5_before_after.json`).
+
+The exact run crashed on its last target, TH-G06 "before", on a client bug: a provider sent
+its error body as a JSON list. The bug is fixed in D-188, but that run is excluded as
+incomplete, as agreed, and eval-e5 was not run again. The open rows' date moved from
+2026-11-29 to 2026-12-07 because eval-e5 dates them today.
+
+**n is tiny (18 headline runs, 9 of them "after" runs) and no row is HUMAN_VERIFIED (7 of 13
+rows are AI_DRAFTED). These numbers cannot show that one method is better.**
+
+| Row | Run | Gold | E5 ANN (before) | E5 exact (after) | Conditions before → after | Closing paper in top 20, before → after |
+| --- | --- | --- | --- | --- | --- | --- |
+| HA-G01 | after | PARTIALLY_ADDRESSED | UNDETERMINED | UNDETERMINED | U, UNMET → same | yes → yes |
+| HA-G01 | before | OPEN | UNDETERMINED | UNDETERMINED | U, UNMET → same | - |
+| HA-G09 | after | PARTIALLY_ADDRESSED | OPEN | OPEN | 3 UNMET → same | yes → yes |
+| HA-G09 | before | OPEN | OPEN | OPEN | 3 UNMET → same | - |
+| HA-G10 | after | PARTIALLY_ADDRESSED | UNDETERMINED | UNDETERMINED | UNMET, U, U → same | yes → yes |
+| HA-G10 | before | OPEN | UNDETERMINED | UNDETERMINED | U, U, U → same | - |
+| SY-G09 | after | PARTIALLY_ADDRESSED | UNDETERMINED | UNDETERMINED | U, UNMET → same | no → no |
+| SY-G09 | before | OPEN | UNDETERMINED | UNDETERMINED | U, UNMET → same | - |
+| SY-G10 | open | OPEN | PARTIALLY_ADDRESSED | PARTIALLY_ADDRESSED | U, PARTLY_MET, U → same | - (confidence 1, not headline) |
+| SY-G11 | open | OPEN | UNDETERMINED | UNDETERMINED | U, U → same | - |
+| SY-G12 | after | PARTIALLY_ADDRESSED | OPEN | OPEN | UNMET → same | no → no |
+| SY-G12 | before | OPEN | OPEN | OPEN | UNMET → same | - |
+| TH-G01 | after | PARTIALLY_ADDRESSED | UNDETERMINED | UNDETERMINED | none (source quote not found) | excluded: ineligible |
+| TH-G01 | before | OPEN | UNDETERMINED | UNDETERMINED | none | excluded: ineligible |
+| TH-G02 | after | PARTIALLY_ADDRESSED | OPEN | OPEN | 3 UNMET → same | no → no |
+| TH-G02 | before | OPEN | OPEN | OPEN | 3 UNMET → same | - |
+| TH-G03 | after | PARTIALLY_ADDRESSED | OPEN | OPEN | 3 UNMET → same | no → no |
+| TH-G03 | before | OPEN | OPEN | OPEN | 3 UNMET → same | - |
+| TH-G05 | after | PARTIALLY_ADDRESSED | UNDETERMINED | **OPEN** | U, U → UNMET, UNMET | no → no |
+| TH-G05 | before | OPEN | UNDETERMINED | UNDETERMINED | U, UNMET → same | - |
+| TH-G06 | after | PARTIALLY_ADDRESSED | UNDETERMINED | UNDETERMINED | U, U → same | no → no |
+| TH-G06 | before | OPEN | UNDETERMINED | (incomplete, excluded) | - | - |
+
+U = UNDETERMINED. Only TH-G05 "after" changed status. Its pool lost candidates on the ANN
+path (23 and 6 instead of 60), so one condition had only 6 passages and the gap was
+UNDETERMINED for coverage. With exact search both conditions had full coverage and were UNMET.
+TH-G06 "after" no longer has a coverage blocker (3 passages before), but its conditions stay
+UNDETERMINED because entailment is below PARTLY_MET.
+
+| Headline metric (18 runs scored on both sides) | ANN (before) | Exact (after) |
+| --- | --- | --- |
+| Coverage (decided / runs) | 8/18 (44%) | 9/18 (50%) |
+| Accuracy on decided | 4/8 (50%) | 4/9 (44%) |
+| False closure | 0/0 (no CLOSED) | 0/0 (no CLOSED) |
+| False PARTIAL (over gold-OPEN runs) | 0/9 | 0/9 |
+| B3 closing-paper recall@20 | 3/9 (33%) | 3/9 (33%) |
+| Quote verification | 0/0 (no quote cited) | 0/0 (no quote cited) |
+
+The ANN column matches the stored ANN run (19 runs: coverage 8/19, false PARTIAL 0/10)
+once TH-G06 "before" is removed.
+
+UNDETERMINED reason codes (per UNDETERMINED condition, headline runs):
+
+| Reason code | ANN (before) | Exact (after) |
+| --- | ---: | ---: |
+| entailment_below_partly | 13 | 13 |
+| no_supporting_evidence | 3 | 1 |
+| strength_not_applicable | 3 | 1 |
+| coverage_full_text_papers:14<15 (HA-G10 before) | 1 | 1 |
+| coverage_passages:K-658895f9c01647fe:3<8 (TH-G06 after) | 1 | 0 |
+| coverage_passages:K-de3f276c95ab3506:6<8 (TH-G05 after) | 1 | 0 |
+
+**Veto check (rule fixed before the run):**
+- No false closure: none.
+- False PARTIAL above 0 of 10: 0 of 9; the tenth gold-OPEN run, TH-G06 "before", is
+  incomplete.
+- A correct decided result became wrong: none. The four correct decided runs (HA-G09,
+  SY-G12, TH-G02 and TH-G03 "before", all OPEN) are unchanged.
+
+The veto did not apply, so `exact` is the default (D-188) and `ann` stays available.
+Limits:
+- Accuracy on decided fell from 4/8 to 4/9. The newly decided TH-G05 "after" is OPEN
+  where gold says PARTIALLY_ADDRESSED.
+- TH-G06 "before" was not assessed in exact mode.
+
+### Demo prebuilds and replays in exact mode (2026-12-07)
+
+Each idea was prebuilt once (`gaptrace prebuild`, as-of 2026-12-01). Then it was replayed
+three times offline (`gaptrace run ... --offline`), each replay in a fresh process. Every
+replay read all of its pool rankings from `pool_rankings` (D-186).
+
+| Idea | Prebuild (real / its replay) | Fresh replays | Cache misses | Gaps with null status | Run time (s) | Rankings reused |
+| --- | --- | --- | --- | --- | --- | --- |
+| TH-I06 | R-01M98NP7X8RB222CY1W7R86GQ5 / R-01M98NW4M0RC49FWJMRN8JCH00 | R-01M98P6ZYYA6WBRG7SK6HC4R0K, R-01M98PBJBKFPA8JJMYGV45MT8Q, R-01M98PFV6GBKY4JGH4Z4XXNAJ9 | 0, 0, 0 | 0, 0, 0 | 143, 131, 167 | 18/18 each |
+| TH-I04 | R-01M98PNHDMSN6NWKHXRABF6YVR / R-01M98PVFKTTY6A0T6EX6ETV7Q3 | R-01M98Q01WR1PZ8C1EA9E3S7C2N, R-01M98Q3TPZ1QSWZ1FP10S0PQVK, R-01M98Q7MVF3JW8RP8TNDM0JCV2 | 0, 0, 0 | 0, 0, 0 | 117, 118, 117 | 20/20 each |
+| TH-I01 | R-01M98QBRYZ10NGMJ9W60AK7JWD / R-01M98QHDW0KAZ5N8SHZ43C6SXR | R-01M98QNFSR6X43SVMKEVNAEXDZ, R-01M98QSE8B6XVK2SA4TGE9M64S, R-01M98QXDV7VYXPP29B29WEZXD2 | 0, 0, 0 | 0, 0, 0 | 123, 124, 262 | 21/21 each |
+
+Run time is the run's own started-to-finished time. The third TH-I01 replay was slower with
+no GPU wait and no cache miss; the delay is spread over many steps (load on the laptop).
+
+Verdict changes against the last real run of each idea before D-188 (all three replays give
+the prebuild's verdicts; E6 claim labels are unchanged for all three ideas):
+
+| Idea | Last real run before | Gap | Before | After | Why |
+| --- | --- | --- | --- | --- | --- |
+| TH-I06 | R-01M98196DSFVYNSEEKAHCC71XH | G-3b4e0b11a9b70090 | OPEN | UNDETERMINED | ANN gave 9 and 18 candidates; with 60, both conditions find weak support (entailment below PARTLY_MET), so the rules abstain instead of UNMET |
+| TH-I04 | R-01M982DMYHJ0Z2BCD9M84PNCWG | G-3b4e0b11a9b70090 | OPEN | UNDETERMINED | same gap and cause as TH-I06 |
+| TH-I04 | R-01M982DMYHJ0Z2BCD9M84PNCWG | G-17fdf1d0d6f9abaa | no verdict | UNDETERMINED | the earlier run hit the list-error bug fixed in D-188 |
+| TH-I01 | R-01M981FEAHSM6ZCTV5CSHZC3PW | G-1a5c9b6430a19300 | no verdict | UNDETERMINED | the earlier run hit the KeyError fixed in D-186 |
+
+No other gap changed. In particular, G-145406d3b7c38340 (TH-I01) stays OPEN with its widened
+pool now searched exactly.
