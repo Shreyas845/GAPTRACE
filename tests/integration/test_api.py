@@ -27,10 +27,11 @@ def mock_runner(**kw: Any) -> Any:
     return run_pipeline(mock_corpus_dir=FIXTURES / "papers", **kw)
 
 
-def client(tmp_path: Path, runner: Any = mock_runner, **kw: Any) -> tuple[TestClient, JobManager]:
+def client(tmp_path: Path, runner: Any = mock_runner, store: Any = None,
+           **kw: Any) -> tuple[TestClient, JobManager]:
     manager = JobManager(runner, tmp_path, heartbeat_s=0.05, secrets=[SECRET], **kw)
     app = create_app(manager, defaults={"snapshot": "S-1", "as_of": "2026-12-01",
-                                        "idea_ids": ["TH-I06"]})
+                                        "idea_ids": ["TH-I06"]}, store=store)
     return TestClient(app), manager
 
 
@@ -48,6 +49,7 @@ def test_index_and_config_routes(tmp_path: Path) -> None:
     c, _ = client(tmp_path)
     page = c.get("/")
     assert page.status_code == 200 and "<title>GapTrace</title>" in page.text
+    assert c.get("/basic").status_code == 200  # the Phase 5 form stays reachable
     cfg = c.get("/api/config").json()
     assert cfg["idea_ids"] == ["TH-I06"] and SECRET not in json.dumps(cfg)
 
@@ -137,3 +139,68 @@ def test_stream_graph_raises_run_stopped(tmp_path: Path, stop_after: int) -> Non
                     runs_dir=tmp_path, store_db=False, progress=seen.append,
                     should_stop=lambda: len(seen) >= stop_after)
     assert seen == ["e1_idea"]
+
+
+REPORT_KEYS = {"report_id", "run_id", "sections", "citation_checks", "wording_violations",
+               "export_allowed", "export_message", "markdown"}
+ADDED_KEYS = {"gap_timeline", "passages", "enrichment"}  # D-185, additive and read-only
+
+
+def done_runner(tmp_path: Path) -> Any:
+    def done(**kw: Any) -> Any:
+        report = make_report().model_copy(update={"sections": [{"title": "Gap verdicts",
+            "items": [{"gap_id": "G-1", "status": "OPEN", "rule_version": "e5-rules-3",
+                       "summary": "G-1 is OPEN.", "statement": "s", "source_quotes": [],
+                       "conditions": []}]}]})
+        return SimpleNamespace(run_id="R-x", run_dir=tmp_path, report=report,
+                               export_allowed=False, export_message="Export refused: x",
+                               summary={"llm_calls": {}})
+    return done
+
+
+def test_the_report_only_gains_the_additive_fields(tmp_path: Path) -> None:
+    c, _ = client(tmp_path, runner=done_runner(tmp_path))
+    job = wait(c, c.post("/api/runs", json={"as_of": "2026-12-01", "idea_text": "x",
+                                            "mode": "mock"}).json()["job_id"])
+    report = c.get(f"/api/runs/{job['job_id']}/report").json()
+    assert set(report) == REPORT_KEYS | ADDED_KEYS
+    assert report["gap_timeline"] == {} and report["passages"] == {}
+    assert report["enrichment"]["note"] == "No record store is connected."
+    assert report["export_allowed"] is False and report["export_message"] == "Export refused: x"
+
+
+def test_a_connected_store_fills_the_timeline_once_per_job(tmp_path: Path) -> None:
+    class Store:
+        calls = 0
+
+        def chunks(self, ids: list[str]) -> dict[str, Any]:
+            Store.calls += 1
+            return {}
+
+        def available_dates(self, ids: list[str]) -> dict[str, Any]:
+            return {}
+
+        def verdicts(self, ids: list[str]) -> list[Any]:
+            return []
+
+    c, _ = client(tmp_path, runner=done_runner(tmp_path), store=Store())
+    job = wait(c, c.post("/api/runs", json={"as_of": "2026-12-01", "idea_text": "x",
+                                            "mode": "mock"}).json()["job_id"])
+    for _ in range(2):
+        report = c.get(f"/api/runs/{job['job_id']}/report").json()
+    assert report["gap_timeline"]["G-1"]["closing_paper"] is None
+    assert report["enrichment"]["note"] is None and Store.calls == 1
+
+
+def test_the_ui_files_are_served_locally_and_name_no_external_host(tmp_path: Path) -> None:
+    c, _ = client(tmp_path)
+    page = c.get("/").text
+    assert "/ui/app.js" in page
+    ui = Path(__file__).resolve().parents[2] / "api" / "static" / "ui"
+    files = [f for f in ui.rglob("*") if f.suffix in {".html", ".js", ".css"}]
+    assert files
+    for f in files:
+        served = c.get("/ui/" + f.relative_to(ui).as_posix())
+        assert served.status_code == 200, f
+        text = served.text.replace("http://www.w3.org/2000/svg", "")  # a namespace, not a URL
+        assert "http://" not in text and "https://" not in text and "//cdn" not in text, f

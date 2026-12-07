@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>GapTrace</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/ui/tokens.css">
+<link rel="stylesheet" href="/ui/app.css">
+</head>
+<body>
+<a class="skip" href="#main" id="skip">Skip to content</a>
+<div class="dotbg" aria-hidden="true"><div class="dotbg-base"></div><div class="dotbg-spot"></div></div>
+<canvas id="field" class="field" aria-hidden="true"></canvas>
+
+<header class="topbar" id="topbar">
+  <div class="wrap topbar-in">
+    <a class="brand" href="#/" aria-label="GapTrace, start">
+      <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18h6M15 18h6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><circle cx="12" cy="18" r="2.6" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 15.4V5M8 8l4-4 4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span class="brand-name">GapTrace</span>
+    </a>
+    <nav class="nav" id="nav" aria-label="Run pages"></nav>
+    <div class="runmeta" id="runmeta"></div>
+  </div>
+</header>
+
+<main id="main" tabindex="-1"></main>
+
+<div class="scrim" id="scrim" hidden></div>
+<aside class="drawer" id="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-h" hidden tabindex="-1">
+  <div class="drawer-in" id="drawer-body"></div>
+</aside>
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+<script type="module" src="/ui/app.js"></script>
+</body>
+</html>

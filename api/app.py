@@ -12,8 +12,10 @@ from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
 
+from api.enrich import RecordStore, empty, enrich
 from api.jobs import JobManager, RunRequest
 from engines.e8_report import render_markdown
 
@@ -36,8 +38,13 @@ class SubmitBody(BaseModel):
         return self
 
 
-def create_app(manager: JobManager, *, defaults: dict[str, Any] | None = None) -> FastAPI:
+def create_app(manager: JobManager, *, defaults: dict[str, Any] | None = None,
+               store: RecordStore | None = None) -> FastAPI:
+    """`store` (read-only) fills the additive report fields of D-185; without it they are
+    empty with a note."""
     app = FastAPI(title="GapTrace (local)", docs_url=None, redoc_url=None)
+    app.mount("/ui", StaticFiles(directory=STATIC / "ui"), name="ui")
+    extras: dict[str, dict[str, Any]] = {}  # job_id -> additive fields, computed once
 
     def job_or_404(job_id: str) -> Any:
         job = manager.get(job_id)
@@ -47,6 +54,11 @@ def create_app(manager: JobManager, *, defaults: dict[str, Any] | None = None) -
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> str:
+        return (STATIC / "ui" / "index.html").read_text(encoding="utf-8")
+
+    @app.get("/basic", response_class=HTMLResponse)
+    def basic() -> str:
+        """The Phase 5 single-page form, kept as a fallback."""
         return (STATIC / "index.html").read_text(encoding="utf-8")
 
     @app.get("/api/config")
@@ -78,12 +90,16 @@ def create_app(manager: JobManager, *, defaults: dict[str, Any] | None = None) -
         if job.outcome is None:
             raise HTTPException(409, f"job is {job.status}; no report yet")
         r = job.outcome.report
+        if job_id not in extras:
+            extras[job_id] = (enrich(r.sections, store) if store is not None
+                              else empty("No record store is connected."))
         return {"report_id": r.report_id, "run_id": r.run_id, "sections": r.sections,
                 "citation_checks": r.citation_checks,
                 "wording_violations": r.wording_violations,
                 "export_allowed": job.outcome.export_allowed,
                 "export_message": job.outcome.export_message,
-                "markdown": render_markdown(r)}
+                "markdown": render_markdown(r),
+                **extras[job_id]}  # D-185: additive, read-only
 
     @app.get("/api/runs/{job_id}/export/{fmt}")
     def export(job_id: str, fmt: Literal["md", "pdf"]) -> FileResponse:

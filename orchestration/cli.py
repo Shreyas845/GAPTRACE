@@ -337,6 +337,7 @@ def serve(
     import uvicorn
 
     from api.app import create_app
+    from api.enrich import DbRecordStore
     from api.jobs import JobManager
 
     settings = get_settings()
@@ -348,8 +349,9 @@ def serve(
     defaults = {"snapshot": snapshot, "as_of": as_of, "mode": "offline",
                 "idea_ids": [i.idea_id for i in ideas]}
     typer.echo(f"GapTrace UI: http://127.0.0.1:{port}/ (Ctrl+C to stop)")
-    uvicorn.run(create_app(manager, defaults=defaults), host="127.0.0.1", port=port,
-                log_level="warning")
+    store = DbRecordStore(make_engine())  # read-only: closing dates and passages (D-185)
+    uvicorn.run(create_app(manager, defaults=defaults, store=store), host="127.0.0.1",
+                port=port, log_level="warning")
 
 
 @app.command("list-models")

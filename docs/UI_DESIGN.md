@@ -1,18 +1,19 @@
 # UI design (Phase 5U)
 
-Status: step 1 checkpoint. Only the results screen exists, as a static prototype in
-`api/static/proto/`, fed by the stored TH-I06 offline replay (R-01M981CK4X1EX7JZ0P04316ENC). The
-other screens wait for approval.
+Status: step 2 (D-185). The UI is plain HTML, CSS and ES modules in `api/static/ui/`, served by
+`gaptrace serve` at `/` with hash routes. The Phase 5 form stays at `/basic`. The step 1
+prototype stays in `api/static/proto/` for reference. Screenshots: `docs/ui_screens_step2/`
+(made with `node scripts/ui_shots.mjs`).
 
 ## Visual direction
 
 The look is an evidence ledger: a calm reading surface with sharp instrument-like accents.
 
 **Palette.**
-- Light mode is warm paper (`#f7f5f0`) with ink text (`#1c1b19`). Dark mode is graphite
-  (`#141517`) with soft paper text. Both follow the OS setting.
-- There is one accent, indigo (`#4f46e5`, `#8b87ff` in dark mode). It is used only for
-  interaction: links, focus and the selected state.
+- Light theme only, whatever the OS setting: warm paper (`#f7f5f0`) with ink text
+  (`#1c1b19`). There is no dark theme.
+- There is one accent, indigo (`#4f46e5`). It is used for interaction (links, focus, the
+  selected state) and for the Start and Live animations.
 - Status colours always come with an icon and the label word, so no meaning rests on colour
   alone:
 
@@ -23,6 +24,7 @@ The look is an evidence ledger: a calm reading surface with sharp instrument-lik
   | CLOSED | green | full disc ● |
   | UNDETERMINED | slate | dashed ring with "?" |
   | `invalid_at_source` | slate | struck ring |
+  | NOT_YET_VERIFIED (UI label only, a gap with no verdict in the run) | plain grey | warning triangle |
 
 **Type.** Only fonts installed with Windows are used, so nothing is fetched or vendored.
 - Segoe UI Variable for headings and body.
@@ -40,48 +42,31 @@ The look is an evidence ledger: a calm reading surface with sharp instrument-lik
 
 With `prefers-reduced-motion`, everything appears in its final state with no movement.
 
-## Screens (4)
+## Routes and screens
 
-1. **Start.** The idea box, three example-idea chips (the demo ideas) and one line on what the
-   tool does and does not claim.
-2. **Live run.** The E1 to E8 pipeline strip, a plain-words status line, and a gently
-   scrolling feed. Reload reconnects to the running job.
-3. **Results.** Built as the prototype:
-   - the idea and its claims;
-   - the anticipation card;
-   - the gap timeline;
-   - the evidence drawer;
-   - feasibility, marked advisory;
-   - limits and UNDETERMINED reasons.
-4. **Report.** The templated report preview, the Markdown and PDF export buttons, and the
-   refusal message with its exact reasons.
+| Route | Screen |
+| --- | --- |
+| `#/` | **Start.** A canvas particle field (at most 1500 dots) drifts, then forms "GapTrace"; the cursor repels the dots and they spring back. On submit the dots form the idea's first words (or "Replay TH-I06"). The loop pauses when the tab is hidden and sleeps once the dots settle; with reduced motion the word is drawn once. One idea box, Options (as-of date, snapshot, live or mock for typed ideas), three demo replay chips, and one line on what the tool shows and does not claim. |
+| `#/run/JOB` | **Live run.** The plain-words status line, the E1 to E8 strip in run order (E5 groups forming, closure retrieval, the closure step and verification, with a pip per step), a dot flow up to the running stage, and the job log as a feed. Polling the job makes a reload reconnect; a job the server forgot (restart) says so. Stage counts (papers found, papers read, quotes verified, gaps, claims) come from the finished run's report only; while the run is going the strip says that counts appear when the report is ready. The dot stream thins at each stage by the ratio of those counts (log scale). |
+| `#/results/JOB` | **Results**, reduced density: Replay chip with an "i" popover (idea ID, as-of, snapshot, run, profile); the idea clamped to 2 lines with "Show full"; Anticipation as one headline sentence, claim chips with their labels and one short verified quote; the gap timeline as single-line rows (statement, line, badge; source paper and dates on hover or focus; a diamond for the closing paper); Feasibility as five chips (facts and hypotheses); Undetermined as a count with "Why?"; one export-status chip. A magnifier on each section and each gap row opens the evidence drawer. |
+| `#/report/JOB` | **Report.** The export status with the exact export message, the quote and wording checks, Markdown and PDF downloads only when export is allowed, and the report preview. |
+| `#/evidence/JOB/TAB` | **Full evidence**, tabs Anticipation, Gaps, Limits, Method: every claim and gap with all its evidence, the limits as reported, and the method, evaluation basis, rule versions and landscape. |
 
-## Interactions
+The drawer holds what left the cards: why a label, gap alignment and outcome, the papers
+searched, closest work (labelled as similarity), the closing paper and the stored status
+before it, the source quote highlighted in its passage with its section, closure conditions
+as collapsed rows (state badge; expand for adequacy, strength, reasons and quotes), "How we
+searched" (collapsed) and the UNDETERMINED reason codes. Nothing was removed, only moved.
 
-- **Anticipation card:**
-  - claim tabs (arrow keys move between them) switch the label, the verified quote and the
-    paper;
-  - the "closest work" list is labelled as similarity only.
-- **Gap timeline:**
-  - each lane is a button, operable with the keyboard;
-  - hover shows the dates;
-  - click or Enter opens the evidence drawer;
-  - status filters toggle lanes.
-- **Evidence drawer:**
-  - it slides in from the right; Esc or the close button closes it, and focus returns to the
-    lane;
-  - it shows the gap's verified source quote with offsets, the paper and its date, and each
-    closure condition with its state, its reasons in plain words and its supporting quotes.
-- **UNDETERMINED:** shown as a result with its reason in plain words (for example "Only 2
-  passages found; 8 are needed"), never as an error.
-- **Unverified, mock or stub content:** carries a visible "unverified" or "mock" mark, and the
-  export buttons show the refusal reasons instead of downloading.
-- **Replay (demo mode):** plays a stored run through screens 2 and 3 at a watchable pace,
-  labelled "Replay of a stored run" throughout.
+**Background and motion.** Result pages have a quiet dot grid with a cursor spotlight (a CSS
+mask, no canvas) and a slight scroll parallax; cards are opaque, so dots never sit behind
+text. Timeline lines draw when the card scrolls into view; hovering a row dims the others;
+the closing-paper diamond pulses once. In the drawer the quote's highlight sweeps in.
 
-## Data the API does not return (proposals, not added)
+## Data the API does not return (proposals)
 
-The hard rule is to propose, not add. The prototype therefore leaves these parts out.
+P-UI-1 and P-UI-2 were approved on 2026-12-07 as additive, read-only report fields and are
+implemented (D-185, see below). P-UI-3 to P-UI-7 remain proposals.
 
 | ID | Needed for | Missing today | Proposal |
 | --- | --- | --- | --- |
@@ -93,5 +78,23 @@ The hard rule is to propose, not add. The prototype therefore leaves these parts
 | P-UI-6 | Replay and showing a stored run | Jobs live in memory; a stored run cannot be opened | A read-only route `GET /api/stored-runs/{run_id}/report` with the same shape as the job report |
 | P-UI-7 | "Recommendations" | Not produced by any engine | Leave it out; show feasibility only |
 
-Until these are approved, the prototype timeline runs from each gap source's date (`t0`) to
-the as-of verdict. It shows no closing-paper marker.
+### Additive report fields (D-185)
+
+`GET /api/runs/{job_id}/report` keeps every existing field and gains three, computed by
+`api/enrich.py` from stored records (read-only; mock records excluded):
+
+```json
+"gap_timeline": {"G-...": {"closing_paper": {"paper_id": "P-...", "title": "...", "available_date": "2023-11-08"} | null,
+                           "basis_conditions": ["K-..."],
+                           "status_before": {"status": "OPEN", "as_of": "2023-05-01", "rule_version": "e5-rules-3"} | null,
+                           "note": "No verdict under e5-rules-3 was stored for a date before 2023-11-08." | null}},
+"passages": {"E-...": {"chunk_id": "C-...", "section": "2.3 RELATED WORK", "text": "...",
+                       "quote_start": 724, "quote_end": 885, "quote_in_passage": true} | null},
+"enrichment": {"version": "ui-enrich/1", "note": null}
+```
+
+Closing paper (display only): for each MET or PARTLY_MET condition, the earliest available
+supporting paper; the closing paper is the latest of those. Only CLOSED and
+PARTIALLY_ADDRESSED gaps have one. `status_before` is the latest stored verdict of the same
+rule version dated before the closing paper; there is none for the demo gaps today (their
+verdicts are all at the as-of date), so the drawer prints the note.
