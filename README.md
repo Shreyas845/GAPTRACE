@@ -34,6 +34,7 @@ work by plan section 1.
 | One GPU user at a time across processes (`.cache/gpu.lock`) | [implemented] | Phase 5 (D-182) |
 | E6 NLI gate, private second opinion and caption cap (`e6-rules-2`) | [implemented] | Phase 5 (D-183); proposal in `docs/PROPOSAL_E6_RULES_2.md` |
 | `eval-e6` on the dev ideas | [implemented] | Phase 5 |
+| E6 per-claim candidates | [planned] | Known limitation: every claim reads the first 8 COMPETITOR papers (claim 1's search). It did not cost recall on dev (known papers found 4/4). Not applied; see `docs/PROPOSAL_E6_CANDIDATES.md` |
 | E6 contestedness | [planned] | Not built in Phase 5 |
 | React UI and SSE progress | [planned] | Replaced for now by a plain page that polls (D-162) |
 | Final evaluation on the sealed test set | [planned] | Phase 6 |

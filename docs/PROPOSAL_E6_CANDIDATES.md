@@ -1,4 +1,6 @@
-# Proposal: per-claim E6 candidates (not applied; awaiting approval)
+# Proposal: per-claim E6 candidates (not applied; kept as a documented limitation)
+
+Decision (Shreyas, 2026-12-07): this proposal is not applied. It stays as a documented limitation. The known anticipating papers were found 4/4 on the dev ideas, and the per-claim defect described below did not cost recall there.
 
 Source: the discovery diagnosis on 2026-11-29 for the four dev ideas with a known
 anticipating paper (TH-I01, TH-I02, TH-I04, TH-I05). It uses the stored `e6-rules-1` runs and
