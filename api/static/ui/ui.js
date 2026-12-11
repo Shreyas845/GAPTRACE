@@ -30,9 +30,9 @@ export function setHeader({ jobId = null, job = null, active = null } = {}) {
   const kind = job.mode === "stored" ? ["replay", icon("replay"), "Replay of a stored run"]
     : job.mode === "offline" ? ["replay", icon("replay"), "Offline re-run from cache"]
     : job.mode === "mock" ? ["mock", icon("warn"), "Mock data, never exported"]
-      : ["live", '<span class="dot"></span>', "Live run"];
+      : null;  // live runs show no chip (the page heading already says "Live run")
   meta.innerHTML = `
-    <span class="chip ${kind[0]}">${kind[1]}<span>${kind[2]}</span></span>
+    ${kind ? `<span class="chip ${kind[0]}">${kind[1]}<span>${kind[2]}</span></span>` : ""}
     <button class="iconbtn" id="info-btn" aria-expanded="false" aria-controls="info-pop" aria-label="Run details">${icon("info")}</button>
     <div class="pop" id="info-pop" role="group" aria-label="Run details" hidden>
       <dl>
