@@ -29,7 +29,9 @@ STEP_LABELS = {"e1_idea": "E1 idea formalization", "e2_discover": "E2 discovery"
                "e2_closure": "E2 closure retrieval", "e4_closure": "E4 closure step",
                "e5_verify": "E5 verification on gap pools", "e3_landscape": "E3 landscape",
                "e6_align": "E6 idea alignment", "e7_feasibility": "E7 feasibility",
-               "e8_report": "E8 report"}
+               "e8_report": "E8 report",
+               # not a workflow node: routing builds a topic snapshot before E2 (routing.py)
+               "e2_corpus": "E2 topic corpus build"}
 
 
 def _now() -> datetime:
@@ -45,6 +47,7 @@ class RunRequest:
     profile: str = "fast"
     mode: str = "offline"            # real, offline or mock
     max_calls: int | None = None
+    domain: str = "auto"             # routing override for typed live ideas (routing.py)
 
 
 @dataclass
@@ -59,6 +62,8 @@ class Job:
     heartbeat_at: datetime | None = None
     finished_at: datetime | None = None
     error: str | None = None
+    snapshot_used: str | None = None   # set when routing chose another snapshot
+    domain: dict[str, Any] | None = None  # the run's domain and banner (summary["domain"])
     log: deque[str] = field(default_factory=lambda: deque(maxlen=200))
     outcome: RunOutcome | None = None
 
@@ -71,7 +76,10 @@ class Job:
             "step_label": STEP_LABELS.get(self.step or "", self.step),
             "steps_done": self.steps_done, "steps": list(STEPS),
             "mode": self.request.mode, "idea_id": self.request.idea_id,
-            "as_of": self.request.as_of.isoformat(), "snapshot": self.request.snapshot,
+            "as_of": self.request.as_of.isoformat(),
+            "snapshot": self.snapshot_used or self.request.snapshot,
+            "snapshot_requested": self.request.snapshot,
+            "domain_override": self.request.domain, "domain": self.domain,
             "profile": self.request.profile,
             "created_at": self.created_at.isoformat(),
             "started_at": self.started_at.isoformat() if self.started_at else None,
@@ -123,6 +131,18 @@ class JobManager:
     def get(self, job_id: str) -> Job | None:
         return self.jobs.get(job_id)
 
+    def run_for_job(self, job_id: str) -> str | None:
+        """The run ID a finished job wrote (runs/jobs/<job_id>.run). Jobs live in memory, so
+        after a server restart this is how a page that still holds a job ID finds its run."""
+        if not job_id.replace("-", "").isalnum():
+            return None
+        path = self.runs_dir / "jobs" / f"{job_id}.run"
+        try:
+            run_id = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        return run_id if run_id.replace("-", "").isalnum() else None
+
     def _heartbeat(self, job: Job, stop: threading.Event) -> None:
         path = self.runs_dir / "jobs" / f"{job.job_id}.heartbeat.log"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -157,13 +177,29 @@ class JobManager:
             text = req.idea_text if req.idea_text is not None else (
                 self.idea_lookup(req.idea_id) if self.idea_lookup and req.idea_id else "")
             job.step = "e1_idea"
+            # Typed ideas in live mode are routed to the corpus they belong to (routing.py);
+            # dev ideas, offline replays and mock runs keep the requested snapshot.
+            routed = req.mode == "real" and req.idea_id is None
+            extra: dict[str, Any] = ({"auto_snapshot": True,
+                                      "stage": lambda s: setattr(job, "step", s),
+                                      "domain_override": req.domain}
+                                     if routed else {})
             job.outcome = self.runner(
                 idea_text=text, as_of=req.as_of, profile=req.profile, runs_dir=self.runs_dir,
                 snapshot_id=req.snapshot if req.mode != "mock" else None,
                 real_llm=req.mode in ("real", "offline"), offline=req.mode == "offline",
                 max_calls=req.max_calls, idea_id=req.idea_id, echo=echo, progress=progress,
                 store_db=req.mode != "mock",
-                should_stop=lambda: time.monotonic() > deadline)
+                should_stop=lambda: time.monotonic() > deadline, **extra)
+            summary = (job.outcome.summary or {}) if job.outcome else {}
+            routing = summary.get("snapshot_routing")
+            if routing:
+                job.snapshot_used = routing.get("snapshot_id")
+            job.domain = summary.get("domain")
+            if job.outcome is not None and job.outcome.run_id:
+                index = self.runs_dir / "jobs" / f"{job.job_id}.run"
+                index.parent.mkdir(parents=True, exist_ok=True)
+                index.write_text(job.outcome.run_id, encoding="utf-8")
             job.status = "finished"
         except RunStopped as exc:
             job.status, job.error = "timed_out", str(exc)

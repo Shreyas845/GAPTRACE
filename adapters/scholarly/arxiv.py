@@ -95,14 +95,17 @@ class ArxivClient:
             out.update({p.arxiv_id: p for p in parse_feed(body) if p.arxiv_id})
         return out
 
-    def search(self, query: str, *, start: date, end: date,
-               limit: int = 25) -> list[ScholarlyPaper]:
-        """Papers whose v1 submission date is in [start, end], most relevant first."""
+    def search(self, query: str, *, start: date, end: date, limit: int = 25,
+               categories: Sequence[str] = ()) -> list[ScholarlyPaper]:
+        """Papers whose v1 submission date is in [start, end], most relevant first; with
+        `categories`, only papers listed in one of those arXiv categories."""
         if not query:
             return []
         window = f"submittedDate:[{start:%Y%m%d}0000 TO {end:%Y%m%d}2359]"
+        cats = (" AND (" + " OR ".join(f"cat:{c}" for c in categories) + ")"
+                if categories else "")
         body = self.http.get_text(self.base_url, params={
-            "search_query": f"({query}) AND {window}", "start": 0,
+            "search_query": f"({query}){cats} AND {window}", "start": 0,
             "max_results": min(limit, MAX_RESULTS), "sortBy": "relevance"}).text
         return [p for p in parse_feed(body)
                 if p.first_version_date and start <= p.first_version_date <= end]

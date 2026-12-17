@@ -282,7 +282,10 @@ def assess_claims(ctx: EngineContext, idea: IdeaProfile, gaps: Sequence[GapObjec
         out.details.append({**_details(claim.claim_id, ant, aligned, features, records, links,
                                        coverage, gaps, gap_evidence, stats, model, failure,
                                        prompt.version, prompt.sha256, t),
-                            "second_opinions": opinions})
+                            "second_opinions": opinions,
+                            # Best cross-encoder score of the claim against any chunk of its
+                            # closest paper (orders closest work; never a label input).
+                            "closest_score": max(closeness.values()) if closeness else None})
     return out
 
 

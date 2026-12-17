@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import time
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -56,7 +57,13 @@ from engines.e2_corpus.dates import RESOLVER_VERSION
 from engines.e2_corpus.dedup import CanonicalPaper, dedup
 from engines.e2_corpus.index import CITATION_CONTEXT, bm25_tokens, save_bm25
 from engines.e2_corpus.parse import PARSER_VERSION, parse_pdf
-from engines.e2_corpus.pdf_fetch import fetch_pdf, pdf_candidates
+from engines.e2_corpus.pdf_fetch import (
+    FetchOutcome,
+    FetchPolicy,
+    fetch_pdf,
+    interleave_by_host,
+    pdf_candidates,
+)
 from eval.gold_loaders import PaperRef, load_gap_rows, load_ideas
 
 ENGINE = "e2_corpus"
@@ -70,12 +77,41 @@ class DomainSpec:
     name: str
     label: str
     queries: list[str]
+    # Idea snapshots (build_snapshot_for_idea) also search arXiv and keep only papers with an
+    # abstract; domain snapshots from domains.yaml keep the defaults and are unchanged.
+    sources: tuple[str, ...] = ("openalex", "semantic_scholar")
+    require_abstract: bool = False
+    # Registry fields (data/snapshots/domains.yaml). The defaults keep the original scm and nlp
+    # builds unchanged; routing and reports read id, description and measured.
+    id: str = ""
+    description: str = ""
+    measured: bool = False
+    evidence_mode: str = "full_text"
+    target_size: int = 60
+    arxiv_categories: tuple[str, ...] = ()
+    discovery_candidates: int | None = None   # None: the profile's discovery budget
+    prefer_arxiv: bool = False                # take arXiv-readable relevant papers first
+    snapshot: str | None = None               # pinned snapshot for routing (else the newest)
 
 
 def load_domains(path: Path) -> dict[str, DomainSpec]:
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    return {name: DomainSpec(name, spec["label"], list(spec["queries"]))
-            for name, spec in raw["domains"].items()}
+    out: dict[str, DomainSpec] = {}
+    for name, spec in raw["domains"].items():
+        extra: dict[str, Any] = {}
+        if "sources" in spec:
+            extra["sources"] = tuple(spec["sources"])
+        out[name] = DomainSpec(
+            name, spec["label"], list(spec["queries"]), id=spec.get("id", ""),
+            description=" ".join(str(spec.get("description", "")).split()),
+            measured=bool(spec.get("measured", False)),
+            evidence_mode=spec.get("evidence_mode", "full_text"),
+            target_size=int(spec.get("target_size", 60)),
+            arxiv_categories=tuple(spec.get("arxiv_categories") or ()),
+            discovery_candidates=spec.get("discovery_candidates"),
+            prefer_arxiv=bool(spec.get("prefer_arxiv", False)),
+            snapshot=spec.get("snapshot"), **extra)
+    return out
 
 
 def snapshot_id_for(domain: str, as_of: date, cfg_hash: str, paper_ids: Sequence[str]) -> str:
@@ -107,6 +143,16 @@ class BuildRequest:
     limit: int
     with_citations: bool = True
     gold_dir: Path | None = None
+    # Seconds allowed for PDF fetching; past it the rest stay abstract-only and the build is
+    # marked partial (domain snapshots, build-domain-snapshot). None: no limit (as before).
+    fetch_budget_s: float | None = None
+    # Concurrent fetching (domain and topic snapshots): workers > 1 uses FetchPolicy (per-host
+    # limit, per-file cap, host circuit breaker, arXiv first). 1: the original serial loop.
+    fetch_workers: int = 1
+    fetch_policy: FetchPolicy | None = None
+    # Search each provider in its own thread (domain and topic snapshots). The candidates are
+    # put back in the serial order, so selection is the same as a serial run would give.
+    parallel_discovery: bool = False
 
 
 @dataclass
@@ -188,11 +234,84 @@ def _not_after(p: ScholarlyPaper, as_of: date) -> bool:
 
 # -- discovery ----------------------------------------------------------------------------
 
+def discover_parallel(svc: BuildServices, spec: DomainSpec, req: BuildRequest,
+                      st: BuildState) -> list[ScholarlyPaper]:
+    """`discover` with one thread per provider. Providers have separate hosts, so their
+    rate limits do not interact; each thread runs its own queries in the serial order and the
+    results are then joined in exactly the order `discover` would produce."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    years = list(range(svc.settings.discovery_start_year, req.snapshot_as_of.year + 1))
+    budget = spec.discovery_candidates or svc.profile.discovery_candidates_per_domain
+    per_slice = max(1, math.ceil(budget / (len(spec.queries) * len(years))))
+    lock = threading.Lock()
+    results: dict[tuple[str, int, str], list[ScholarlyPaper]] = {}
+
+    def run_provider(client: Any) -> None:
+        for query in spec.queries:
+            for year in years:
+                with lock:
+                    if not st.allowed(client.name):
+                        continue
+                try:
+                    papers = client.search(query, year=year, limit=per_slice)
+                except HttpError as exc:
+                    with lock:
+                        st.failed(client.name, exc, query=query, year=year)
+                    continue
+                with lock:
+                    st.ok(client.name)
+                    st.counts[f"discovered_{client.name}"] += len(papers)
+                results[(query, year, client.name)] = papers
+
+    arxiv_results: dict[str, list[ScholarlyPaper]] = {}
+
+    def run_arxiv() -> None:
+        assert svc.arxiv is not None
+        start = date(svc.settings.discovery_start_year, 1, 1)
+        per_query = max(1, math.ceil(budget / len(spec.queries)))
+        for query in spec.queries:
+            with lock:
+                if not st.allowed("arxiv"):
+                    break
+            try:
+                papers = svc.arxiv.search(query, start=start, end=req.snapshot_as_of,
+                                          limit=per_query, categories=spec.arxiv_categories)
+            except HttpError as exc:
+                with lock:
+                    st.failed("arxiv", exc, query=query)
+                continue
+            with lock:
+                st.ok("arxiv")
+                st.counts["discovered_arxiv"] += len(papers)
+            arxiv_results[query] = papers
+
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="discover") as pool:
+        futures = [pool.submit(run_provider, c) for c in (svc.openalex, svc.s2)]
+        if "arxiv" in spec.sources and svc.arxiv is not None:
+            futures.append(pool.submit(run_arxiv))
+        for fut in futures:
+            fut.result()
+    found: list[ScholarlyPaper] = []
+    for query in spec.queries:
+        for year in years:
+            for client in (svc.openalex, svc.s2):
+                found += [p for p in results.get((query, year, client.name), [])
+                          if p.title and _not_after(p, req.snapshot_as_of)]
+    for query in spec.queries:
+        found += [p for p in arxiv_results.get(query, [])
+                  if p.title and _not_after(p, req.snapshot_as_of)]
+    return found
+
+
 def discover(svc: BuildServices, spec: DomainSpec, req: BuildRequest,
              st: BuildState) -> list[ScholarlyPaper]:
+    if req.parallel_discovery:
+        return discover_parallel(svc, spec, req, st)
     years = list(range(svc.settings.discovery_start_year, req.snapshot_as_of.year + 1))
-    per_slice = max(1, math.ceil(svc.profile.discovery_candidates_per_domain
-                                 / (len(spec.queries) * len(years))))
+    budget = spec.discovery_candidates or svc.profile.discovery_candidates_per_domain
+    per_slice = max(1, math.ceil(budget / (len(spec.queries) * len(years))))
     found: list[ScholarlyPaper] = []
     for query in spec.queries:
         for year in years:
@@ -207,6 +326,22 @@ def discover(svc: BuildServices, spec: DomainSpec, req: BuildRequest,
                 st.ok(client.name)
                 st.counts[f"discovered_{client.name}"] += len(papers)
                 found += [p for p in papers if p.title and _not_after(p, req.snapshot_as_of)]
+    if "arxiv" in spec.sources and svc.arxiv is not None:
+        start = date(svc.settings.discovery_start_year, 1, 1)
+        per_query = max(1, math.ceil(budget / len(spec.queries)))
+        for query in spec.queries:
+            if not st.allowed("arxiv"):
+                break
+            try:
+                papers = svc.arxiv.search(query, start=start, end=req.snapshot_as_of,
+                                          limit=per_query,
+                                          categories=spec.arxiv_categories)
+            except HttpError as exc:
+                st.failed("arxiv", exc, query=query)
+                continue
+            st.ok("arxiv")
+            st.counts["discovered_arxiv"] += len(papers)
+            found += [p for p in papers if p.title and _not_after(p, req.snapshot_as_of)]
     return found
 
 
@@ -250,6 +385,12 @@ def gold_papers(svc: BuildServices, spec: DomainSpec, gold_dir: Path | None,
 
 def select_relevant(svc: BuildServices, spec: DomainSpec, papers: list[CanonicalPaper],
                     forced: set[str], limit: int, st: BuildState) -> list[_Selection]:
+    if spec.require_abstract:
+        st.counts["dropped_no_abstract"] = sum(1 for p in papers if not (p.abstract or "").strip()
+                                               and p.paper_id not in forced)
+        papers = [p for p in papers if (p.abstract or "").strip() or p.paper_id in forced]
+    if not papers:
+        return []
     instruction = svc.settings.embedder_query_instruction
     seeds = svc.embedder.embed([instruction + q for q in spec.queries])
     vectors = svc.embedder.embed([f"{p.title}. {p.abstract or ''}" for p in papers])
@@ -261,6 +402,9 @@ def select_relevant(svc: BuildServices, spec: DomainSpec, papers: list[Canonical
     relevant = sorted(((p, s) for p, s in scored if p.paper_id not in forced
                        and s >= svc.settings.relevance_min_score),
                       key=lambda t: (-t[1], t[0].paper_id))
+    if spec.prefer_arxiv:  # relevant arXiv-readable papers first, each group by score
+        relevant.sort(key=lambda t: t[0].arxiv_id is None)
+        st.counts["relevant_arxiv"] = sum(1 for p, _ in relevant if p.arxiv_id)
     st.counts["relevant"] = len(relevant) + len(keep_forced)
     room = max(0, limit - len(keep_forced))
     return keep_forced + [_Selection(p, False, s) for p, s in relevant[:room]]
@@ -334,10 +478,106 @@ def store_papers(svc: BuildServices, selected: list[_Selection]) -> None:
             _upsert_metadata(session, svc, sel.paper)
 
 
-def fetch_and_parse(svc: BuildServices, selected: list[_Selection], st: BuildState) -> None:
+def _prior_attempts(svc: BuildServices, paper_id: str) -> list[dict[str, Any]]:
+    with Session(svc.engine) as session:
+        return [{c.key: getattr(row, c.key) for c in PdfAcquisitionRow.__table__.columns}
+                for row in session.scalars(select(PdfAcquisitionRow).where(
+                    PdfAcquisitionRow.paper_id == paper_id))]
+
+
+def _record_fetch(svc: BuildServices, p: CanonicalPaper, outcome: FetchOutcome,
+                  st: BuildState) -> None:
+    """Store the attempts, then parse a fetched PDF (main thread, one paper at a time)."""
+    if outcome.attempts:
+        with Session(svc.engine) as session, session.begin():
+            for attempt in outcome.attempts:
+                row = {**attempt, **_prov(svc)}
+                stmt = pg_insert(PdfAcquisitionRow).values(**row)
+                session.execute(stmt.on_conflict_do_update(
+                    index_elements=["paper_id", "pdf_url"],
+                    set_={k: stmt.excluded[k] for k in row if k not in {"paper_id",
+                                                                        "pdf_url"}}))
+    if outcome.status == "skipped_host":
+        st.counts["pdf_skipped_host_breaker"] += 1
+        return
+    if outcome.status != "ok" or outcome.path is None or outcome.document_id is None:
+        st.counts["pdf_failed"] += 1
+        st.pdf_failures.append({"paper_id": p.paper_id, "title": p.title,
+                                "attempts": [{"url": a["pdf_url"], "status": a["status"],
+                                              "http_status": a.get("http_status")}
+                                             for a in outcome.attempts]})
+        return
+    st.counts["pdf_fetched"] += 1
+    st.documents[p.paper_id] = outcome.document_id
+    _parse_one(svc, p, outcome.document_id, outcome.path, st)
+
+
+def fetch_and_parse_concurrent(svc: BuildServices, selected: list[_Selection], st: BuildState,
+                               budget_s: float | None, workers: int,
+                               policy: FetchPolicy) -> None:
+    """Downloads run in `workers` threads (the policy limits each host); storing and parsing
+    stay on this thread in completion order. arXiv-readable papers are scheduled first. Past
+    the time budget nothing new starts; papers not fetched stay abstract-only. Papers are
+    taken round-robin over their first host, so the workers spread over hosts."""
+    from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+
     pdf_dir = svc.settings.pdfs_dir
+    deadline = time.monotonic() + budget_s if budget_s is not None else None
+    queue = interleave_by_host(
+        selected, lambda sel: policy.first_host(pdf_candidates(sel.paper.oa_locations,
+                                                               sel.paper.arxiv_id)))
+    pending: dict[Future[FetchOutcome], CanonicalPaper] = {}
+    done = 0
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pdf") as pool:
+        items = iter(queue)
+        exhausted = False
+        while pending or not exhausted:
+            while not exhausted and len(pending) < workers:
+                sel = next(items, None)
+                if sel is None:
+                    exhausted = True
+                    break
+                p = sel.paper
+                if deadline is not None and time.monotonic() > deadline:
+                    st.counts["pdf_skipped_time_budget"] += 1
+                    continue
+                candidates = pdf_candidates(p.oa_locations, p.arxiv_id)
+                if not candidates:
+                    st.counts["no_oa_location"] += 1
+                    continue
+                prior = _prior_attempts(svc, p.paper_id)
+                pending[pool.submit(fetch_pdf, p.paper_id, candidates, svc.http, pdf_dir,
+                                    prior, policy)] = p
+            if not pending:
+                continue
+            finished, _ = wait(list(pending), return_when=FIRST_COMPLETED)
+            for fut in finished:
+                p = pending.pop(fut)
+                try:
+                    outcome = fut.result()
+                except Exception as exc:  # noqa: BLE001 - one paper's failure is counted
+                    st.counts["pdf_failed"] += 1
+                    st.pdf_failures.append({"paper_id": p.paper_id, "title": p.title,
+                                            "attempts": [], "error": str(exc)[:200]})
+                    continue
+                _record_fetch(svc, p, outcome, st)
+                done += 1
+                if done % 10 == 0:
+                    svc.echo(f"  fetched and parsed {done} papers ({len(pending)} in flight)")
+    if policy.open_hosts():
+        st.counts["hosts_skipped_by_breaker"] = len(policy.open_hosts())
+        svc.echo(f"      circuit breaker opened for: {', '.join(policy.open_hosts())}")
+
+
+def fetch_and_parse(svc: BuildServices, selected: list[_Selection], st: BuildState,
+                    budget_s: float | None = None) -> None:
+    pdf_dir = svc.settings.pdfs_dir
+    deadline = time.monotonic() + budget_s if budget_s is not None else None
     for n, sel in enumerate(selected, start=1):
         p = sel.paper
+        if deadline is not None and time.monotonic() > deadline:
+            st.counts["pdf_skipped_time_budget"] += 1
+            continue
         candidates = pdf_candidates(p.oa_locations, p.arxiv_id)
         if not candidates:
             st.counts["no_oa_location"] += 1
@@ -693,9 +933,11 @@ def build_bm25(engine: Engine, snapshot_id: str, snapshots_dir: Path,
                      [cid for cid, _ in rows], [bm25_tokens(t) for _, t in rows])
 
 
-def build_corpus(svc: BuildServices, req: BuildRequest) -> dict[str, Any]:
+def build_corpus(svc: BuildServices, req: BuildRequest,
+                 spec: DomainSpec | None = None) -> dict[str, Any]:
+    """`spec` defaults to the domain's entry in domains.yaml; an idea snapshot passes its own."""
     started = utc_now()
-    spec = load_domains(svc.settings.domains_file)[req.domain]
+    spec = spec or load_domains(svc.settings.domains_file)[req.domain]
     st = BuildState(echo=svc.echo, http=svc.http, hosts=provider_hosts(svc))
     if (not svc.s2.headers and svc.settings.s2_cache_only_without_key
             and isinstance(svc.http, CachedHttp)):
@@ -716,7 +958,9 @@ def build_corpus(svc: BuildServices, req: BuildRequest) -> dict[str, Any]:
     st.counts["after_dedup"] = len(canon)
     st.counts["forced_gold"] = len(forced)
     svc.echo(f"      {len(found)} candidates ({st.counts['discovered_openalex']} OpenAlex, "
-             f"{st.counts['discovered_semantic_scholar']} Semantic Scholar), {len(canon)} "
+             f"{st.counts['discovered_semantic_scholar']} Semantic Scholar"
+             + (f", {st.counts['discovered_arxiv']} arXiv" if "arxiv" in spec.sources else "")
+             + f"), {len(canon)} "
              f"after dedup, {len(forced)} gold papers force-included")
 
     svc.echo("[2/9] Relevance filter and selection")
@@ -742,7 +986,11 @@ def build_corpus(svc: BuildServices, req: BuildRequest) -> dict[str, Any]:
     st.counts.update({f"dates_{k}": v for k, v in dates["counts"].items()})
     svc.echo(f"      available dates ({RESOLVER_VERSION}): {dates['counts']}")
     svc.echo("[5/9] Fetching open-access PDFs, parsing and chunking")
-    fetch_and_parse(svc, selected, st)
+    if req.fetch_workers > 1:
+        fetch_and_parse_concurrent(svc, selected, st, req.fetch_budget_s, req.fetch_workers,
+                                   req.fetch_policy or FetchPolicy())
+    else:
+        fetch_and_parse(svc, selected, st, req.fetch_budget_s)
     with Session(svc.engine) as session:
         ok_docs = list(session.scalars(select(DocumentParseRow.document_id).where(
             DocumentParseRow.document_id.in_(list(st.documents.values())),

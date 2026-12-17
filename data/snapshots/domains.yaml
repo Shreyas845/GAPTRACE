@@ -1,8 +1,26 @@
-# Domains and seed queries (docs/PLAN_ADDENDUM_2.md B1). Edit queries here, not in code.
-# Discovery runs one slice per publication year from discovery_start_year to the snapshot date.
+# Domain registry (docs/PLAN_ADDENDUM_2.md B1; five domains since docs/DOMAIN_EXPANSION_LOG.md).
+# Edit queries here, not in code. Discovery runs one slice per publication year from
+# discovery_start_year to the snapshot date.
+#
+# Fields: id (D1..D5), label, description (read by the E1 domain prompt, e1_domain/v1, and the
+# router's embedding fallback), measured (true only where dev gold rows exist), evidence_mode
+# (the mode the build aims for; each snapshot's manifest records what it got), target_size,
+# arxiv_categories, sources, discovery_candidates, prefer_arxiv, snapshot (pinned for routing),
+# queries.
+# The scm and nlp entries keep their original label, queries and sources: their builds are
+# unchanged (the extra fields are read only by routing, reports and the new builds).
 domains:
   scm:
+    id: D1
     label: AI and ML methods in supply chain management
+    description: >-
+      Machine learning, optimisation and AI for supply chains: demand forecasting, inventory
+      control, vehicle routing and logistics, supplier risk and disruption prediction.
+    measured: true
+    snapshot: S-cf65e55767dd7a97   # pinned for routing (the scm demo snapshot)
+    evidence_mode: abstract_only   # observed: 20 of 60 papers with full text in S-cf65e55767dd7a97
+    target_size: 60
+    arxiv_categories: []
     queries:
       - demand forecasting machine learning supply chain
       - inventory optimization reinforcement learning
@@ -16,10 +34,98 @@ domains:
       - graph neural networks supply chain
       - large language models supply chain
   nlp:
+    id: D2
     label: Retrieval-augmented and efficient language models
+    description: >-
+      Natural language processing with large language models: retrieval-augmented generation,
+      efficient and long-context transformers, language model calibration and evaluation.
+    measured: true
+    snapshot: S-b52ec2bcfe23c873   # pinned for routing (the nlp demo snapshot)
+    evidence_mode: full_text       # observed: 52 of 60 papers with full text in S-b52ec2bcfe23c873
+    target_size: 60
+    arxiv_categories: []
     queries:
       - retrieval-augmented language model
       - retrieval-augmented generation
       - efficient transformer long context language model
       - language model calibration
       - internet-augmented language model
+  healthcare_medical_ai:
+    id: D3
+    label: Healthcare and medical AI
+    description: >-
+      AI and machine learning for medicine and healthcare: medical imaging (radiology,
+      mammography, microwave imaging), disease detection and diagnosis, clinical outcome
+      prediction from health records, and biosignals such as ECG and EEG.
+    measured: false
+    evidence_mode: full_text
+    target_size: 200
+    arxiv_categories: [eess.IV, cs.CV, cs.LG, eess.SP]
+    sources: [arxiv, openalex, semantic_scholar]
+    discovery_candidates: 600
+    prefer_arxiv: true
+    queries:
+      - deep learning medical image segmentation
+      - medical image classification convolutional neural network
+      - chest x-ray deep learning diagnosis
+      - clinical outcome prediction electronic health records machine learning
+      - ECG arrhythmia classification deep learning
+      - EEG signal classification deep learning
+      - breast cancer detection deep learning mammography
+      - federated learning medical imaging
+      - explainable AI clinical decision support
+      # seed: the queries E1 formed for the breast-cancer idea (snapshot S-187dd33c98be6621)
+      - microwave radiometry breast cancer
+      - microwave imaging cancer
+      - non-invasive breast cancer screening
+  cybersecurity_ml:
+    id: D4
+    label: Machine learning for cybersecurity
+    description: >-
+      Machine learning for computer and network security: intrusion and anomaly detection in
+      network traffic, malware detection and classification, phishing detection, and the
+      adversarial robustness of security models.
+    measured: false
+    evidence_mode: full_text
+    target_size: 200
+    arxiv_categories: [cs.CR, cs.LG]
+    sources: [arxiv, openalex, semantic_scholar]
+    discovery_candidates: 600
+    prefer_arxiv: true
+    queries:
+      - network intrusion detection deep learning
+      - anomaly detection network traffic machine learning
+      - malware detection deep learning
+      - android malware classification machine learning
+      - phishing detection machine learning
+      - phishing website detection deep learning
+      - adversarial robustness deep neural networks
+      - adversarial attacks intrusion detection systems
+      - graph neural network intrusion detection
+      - large language models cybersecurity
+  iot_edge_smart_energy:
+    id: D5
+    label: IoT, edge AI and smart energy
+    description: >-
+      Internet of Things and edge computing with machine learning: TinyML and on-device
+      inference, model compression for edge devices, IoT anomaly detection, smart grids, and
+      forecasting of electricity load, building energy use and renewable generation.
+    measured: false
+    evidence_mode: full_text
+    target_size: 200
+    arxiv_categories: [cs.NI, eess.SY, cs.LG]
+    sources: [arxiv, openalex, semantic_scholar]
+    discovery_candidates: 600
+    prefer_arxiv: true
+    queries:
+      - TinyML microcontroller neural network inference
+      - edge AI inference IoT devices
+      - federated learning internet of things
+      - IoT anomaly detection deep learning
+      - model compression edge devices
+      - smart grid machine learning
+      - load forecasting deep learning smart grid
+      - building energy consumption forecasting machine learning
+      - solar power forecasting deep learning
+      - reinforcement learning energy management smart home
+      - wireless sensor networks machine learning

@@ -63,6 +63,7 @@ from eval.retrieval_eval import (
 from orchestration.runner import llm_call_counts, run_pipeline
 from orchestration.services import (
     http_totals,
+    make_build_services,
     make_embedder,
     make_http,
     make_llm,
@@ -132,6 +133,13 @@ def run(
     offline: Annotated[bool, typer.Option(
         help="Replay: LLM answers from the cache only and stored gap pools only; no network "
              "(needs --llm real and a prebuilt idea).")] = False,
+    auto_snapshot: Annotated[bool, typer.Option(
+        help="Route by E1's domain: the domain's snapshot for nlp/scm ideas, else this "
+             "idea's topic snapshot, built first if missing (--idea-file, --llm real).")]
+        = False,
+    domain: Annotated[str, typer.Option(
+        help="With --auto-snapshot: auto (E1 label, then similarity), a domain name from "
+             "domains.yaml, or topic.")] = "auto",
 ) -> None:
     """Run the workflow and write a run folder named by run ID, with report.md and
     report.pdf when every export check passes (mock runs are never exported)."""
@@ -150,7 +158,8 @@ def run(
                                runs_dir=runs_dir, store_db=db, snapshot_id=snapshot,
                                real_llm=llm is LLMMode.real, max_calls=max_calls,
                                idea_id=idea_id, echo=lambda m: typer.echo(m, err=True),
-                               offline=offline)
+                               offline=offline, auto_snapshot=auto_snapshot,
+                               domain_override=domain)
     except OperationalError:
         typer.echo("Database not reachable. Start it with: docker compose up -d "
                    "(or pass --no-db).", err=True)
@@ -193,6 +202,12 @@ def run(
         if isinstance(c, ClaimAssessment):
             typer.echo(f"Claim {c.claim_id}: anticipation {internal_label(c)}; "
                        f"gap alignment {c.gap_alignment}; outcome {c.gap_outcome}")
+    if (dom := summary.get("domain")):
+        typer.echo(f"Domain: {dom['banner']}")
+    if (route := summary.get("snapshot_routing")):
+        typer.echo(f"Routing: {route['domain']} via {route['via']} ({route['rule']}); snapshot "
+                   f"{route['snapshot_id']}; E1 label {route['e1_label'].get('domain')} "
+                   f"({route['e1_label'].get('confidence')})")
     typer.echo(f"Stored in database: {'yes' if outcome.stored_in_db else 'no (--no-db)'}")
     typer.echo(outcome.export_message)
     for path in summary["export"].get("paths") or []:
@@ -346,8 +361,12 @@ def serve(
     manager = JobManager(run_pipeline, settings.runs_dir, timeout_s=timeout_minutes * 60,
                          idea_lookup=lambda i: _idea_text(None, i),
                          secrets=settings.all_secrets())
+    registry = load_domains(settings.domains_file)
     defaults = {"snapshot": snapshot, "as_of": as_of, "mode": "offline",
-                "idea_ids": [i.idea_id for i in ideas]}
+                "idea_ids": [i.idea_id for i in ideas],
+                # the domain selector: auto, each registry domain, or a topic snapshot
+                "domains": [{"name": n, "id": d.id, "label": d.label, "measured": d.measured}
+                            for n, d in registry.items()]}
     typer.echo(f"GapTrace UI: http://127.0.0.1:{port}/ (Ctrl+C to stop)")
     store = DbRecordStore(make_engine())  # read-only: closing dates and passages (D-185)
     uvicorn.run(create_app(manager, defaults=defaults, store=store), host="127.0.0.1",
@@ -540,6 +559,128 @@ def build_corpus_command(
     typer.echo(f"  quarantined: {len(manifest['quarantine'])}; parse failures: "
                f"{len(manifest['parse_failures'])}; gold papers missing: "
                f"{manifest['gold_missing'] or 'none'}")
+
+
+@app.command("build-domain-snapshot")
+def build_domain_snapshot_command(
+    domain: Annotated[str, typer.Option(help="An unmeasured domain from domains.yaml.")],
+    snapshot_as_of: Annotated[datetime, typer.Option(formats=["%Y-%m-%d"])],
+    profile: Annotated[Profile, typer.Option()] = Profile.fast,
+    target_papers: Annotated[int | None, typer.Option(
+        "--target-papers", "--limit",
+        help="Papers to keep (default: the domain's target_size).")] = None,
+    fetch_minutes: Annotated[float, typer.Option(
+        help="PDF fetching time budget; the rest stay abstract-only (partial).")] = 40.0,
+    fetch_workers: Annotated[int, typer.Option(
+        help="Concurrent PDF downloads (1: the serial build).")] = 6,
+    file_cap_seconds: Annotated[float, typer.Option(
+        help="Time cap per PDF over all its locations and attempts.")] = 45.0,
+) -> None:
+    """Build a snapshot for an unmeasured registry domain (no gold data, no citations,
+    abstract-only chunks for papers without full text). Rerunning resumes from the caches:
+    searches, fetched PDFs and parses are reused, so only the missing work is done."""
+    import shutil
+
+    from sqlalchemy import text as sql_text
+
+    from engines.e2_corpus.domain_snapshot import BuildLocked, build_domain_snapshot
+    from engines.e2_corpus.pdf_fetch import FetchPolicy
+
+    settings = get_settings()
+    configure_logging(console=False, secrets=settings.all_secrets())
+    free_gb = shutil.disk_usage(Path.cwd()).free / 1e9
+    typer.echo(f"Free disk: {free_gb:.1f} GB")
+    if free_gb < 15:
+        typer.echo("Under 15 GB free: not building.", err=True)
+        raise typer.Exit(1)
+    spec = load_domains(settings.domains_file).get(domain)
+    if spec is None or spec.measured:
+        typer.echo(f"{domain!r} is not an unmeasured domain in {settings.domains_file}",
+                   err=True)
+        raise typer.Exit(1)
+    typer.echo("OpenAlex key set: "
+               f"{'yes' if settings.openalex_api_key.get_secret_value() else 'no'}; "
+               "Semantic Scholar key set: "
+               f"{'yes' if settings.semantic_scholar_api_key.get_secret_value() else 'no'}")
+
+    def stamped(msg: str) -> None:  # stage times are read from these stamps
+        typer.echo(f"[{datetime.now():%H:%M:%S}] {msg}")
+
+    svc = make_build_services(settings, PROFILES[profile.value], run_id=new_run_id(),
+                              echo=stamped, engine=_engine())
+    started = datetime.now()
+    policy = FetchPolicy(file_cap_s=file_cap_seconds) if fetch_workers > 1 else None
+    try:
+        manifest = build_domain_snapshot(svc, spec, snapshot_as_of.date(), limit=target_papers,
+                                         fetch_budget_s=fetch_minutes * 60,
+                                         fetch_workers=fetch_workers, policy=policy)
+    except BuildLocked as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    info, sid = manifest["domain_snapshot"], manifest["snapshot_id"]
+    with svc.engine.connect() as conn:
+        lo, hi = conn.execute(sql_text(
+            "select min(coalesce(pr.first_version_date, pr.published_date)), "
+            "max(coalesce(pr.first_version_date, pr.published_date)) from snapshot_papers sp "
+            "join paper_records pr on pr.paper_id = sp.paper_id where sp.snapshot_id = :s"),
+            {"s": sid}).one()
+        size = conn.execute(sql_text(
+            "select coalesce(sum(pg_column_size(c.*)), 0) from chunks c join documents d on "
+            "d.document_id = c.document_id join snapshot_papers sp on sp.paper_id = d.paper_id "
+            "where sp.snapshot_id = :s"), {"s": sid}).scalar_one()
+    typer.echo(f"Snapshot {sid} ({domain}, {spec.id}): {info['status']}")
+    typer.echo(f"  papers: {info['papers']}; with full text: {info['full_text_papers']}; "
+               f"abstract-only: {info['abstract_only_papers']}; no text: "
+               f"{info['no_text_papers']}; evidence mode: {info['evidence_mode']}")
+    typer.echo(f"  date range: {lo} to {hi}; chunk data: {size / 1e6:.1f} MB; free disk now: "
+               f"{shutil.disk_usage(Path.cwd()).free / 1e9:.1f} GB; time: "
+               f"{(datetime.now() - started).total_seconds() / 60:.1f} min")
+    typer.echo(f"  sources: {info['sources_used']}; arXiv-readable relevant: "
+               f"{info['relevant_arxiv']}; disabled after 429: "
+               f"{info['providers_disabled_after_429'] or 'none'}")
+    typer.echo(f"  abstract-only reasons: {info['abstract_only_reasons']}")
+    fetch = info["fetch"]
+    typer.echo(f"  fetch: {fetch['workers']} workers, per host {fetch['per_host']} "
+               f"{fetch['host_limits']}, cap {fetch['file_cap_s']} s; hosts skipped by the "
+               f"breaker: {fetch['hosts_skipped_by_breaker'] or 'none'}")
+    typer.echo(f"  embedder device: {getattr(svc.embedder, 'device', None)}; model batch "
+               f"{getattr(svc.embedder, 'batch_size', None)}; "
+               f"{settings.embed_batch_size * 8} chunks per database batch")
+
+
+@app.command("build-idea-snapshot")
+def build_idea_snapshot_command(
+    idea_file: Annotated[Path, typer.Option(exists=True, dir_okay=False, readable=True)],
+    snapshot_as_of: Annotated[datetime, typer.Option(formats=["%Y-%m-%d"])],
+    profile: Annotated[Profile, typer.Option()] = Profile.fast,
+    limit: Annotated[int, typer.Option(help="Papers with an abstract to keep.")] = 60,
+    max_calls: Annotated[int | None, typer.Option(help="LLM budget (E1 only).")] = 20,
+) -> None:
+    """A new snapshot for an idea outside the prebuilt domains: E1 queries, OpenAlex, Semantic
+    Scholar and arXiv discovery, OA full text where available, abstract-only otherwise."""
+    from engines.e2_corpus.idea_snapshot import build_snapshot_for_idea, plan_for_idea
+
+    settings = get_settings()
+    configure_logging(console=False, secrets=settings.all_secrets())
+    text = idea_file.read_text(encoding="utf-8")
+    run_id = new_run_id()
+    llm = make_llm(settings, max_calls=max_calls, command="build-idea-snapshot")
+    plan = plan_for_idea(_ctx(profile, snapshot_as_of.date(), run_id, "none"), text, llm)
+    typer.echo(f"E1 ({plan.e1_method}) queries for {plan.domain}:")
+    for q in plan.queries:
+        typer.echo(f"  - {q}")
+    http = make_http(settings)
+    openalex, s2, crossref = make_scholarly_clients(settings, http)
+    svc = BuildServices(settings=settings, profile=PROFILES[profile.value], engine=_engine(),
+                        openalex=openalex, s2=s2, crossref=crossref, http=http,
+                        embedder=make_embedder(settings), echo=typer.echo, today=date.today(),
+                        run_id=run_id, arxiv=ArxivClient(http))
+    manifest = build_snapshot_for_idea(svc, plan, snapshot_as_of.date(), limit)
+    info = manifest["idea_snapshot"]
+    typer.echo(f"Snapshot {manifest['snapshot_id']} ({plan.domain}, as of "
+               f"{manifest['snapshot_as_of']}): papers {info['papers']}, full text "
+               f"{info['full_text_papers']}, abstract only {info['abstract_only_papers']}, "
+               f"no text {info['no_text_papers']}; sources {info['sources_used']}")
 
 
 @app.command()

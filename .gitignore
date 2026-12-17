@@ -19,6 +19,9 @@ wheels/
 # Secrets
 .env
 
+# Database backups (pg_dump files; never commit)
+/backups/
+
 # Data: only data/gold/dev is tracked; everything else is rebuildable or kept out of the repo
 data/snapshots/*
 !data/snapshots/domains.yaml

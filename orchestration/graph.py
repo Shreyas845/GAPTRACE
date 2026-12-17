@@ -22,6 +22,7 @@ from contracts import (
     RetrievalHit,
 )
 from contracts.enums import GapStatus
+from core.config.settings import get_settings
 from core.llm import CallBudgetExhausted
 from engines import (
     e1_idea,
@@ -43,6 +44,7 @@ from engines.e4_evidence.roles import (
 from engines.e5_verify import conditions as e5_conditions
 from engines.e5_verify import formation as e5_formation
 from engines.e5_verify import verify as e5_assess
+from engines.e5_verify.formation import specificity as gap_specificity
 from orchestration.deps import EngineDeps
 from orchestration.state import RunState
 from orchestration.verification import PoolBuildFailed
@@ -206,6 +208,10 @@ def build_graph(deps: EngineDeps, *, until: str | None = None) -> Any:
         condition over the passages it assesses); this step only keeps the graph's shape."""
         return {}
 
+    def _source_text(paper_id: str) -> str:
+        """The source paper's stored text (full text, else its abstract chunk), joined."""
+        return "\n".join(c.text for c in deps.retriever.paper_chunks(paper_id))
+
     def form_node(state: RunState) -> dict[str, Any]:
         """E5 Part A and B: gaps from verified GAP_SOURCE evidence, then conditions drafted,
         reviewed and frozen per eligible gap (at most `e5_max_gaps`). Only gaps with frozen
@@ -215,7 +221,17 @@ def build_graph(deps: EngineDeps, *, until: str | None = None) -> Any:
         papers = state["papers"]
         retriever_papers = getattr(deps.retriever, "papers", {})
         dates = {pid: getattr(retriever_papers.get(pid), "available", None) for pid in papers}
-        all_gaps = e5_formation.form_gaps(context, list(evidence.values()), papers,
+        candidates = list(evidence.values())
+        specificity: dict[str, Any] = {}
+        if deps.idea_mode:  # idea-mode guard (c): generic survey sentences are not gaps
+            gap_like = [(e.evidence_id, e.quote) for e in candidates
+                        if e.evidence_type in e5_formation.GAP_TYPES]
+            kept, rejected = gap_specificity.filter_texts(gap_like)
+            drop = {r["id"] for r in rejected}
+            candidates = [e for e in candidates if e.evidence_id not in drop]
+            specificity = {"version": gap_specificity.VERSION, "candidates": len(gap_like),
+                           "kept": len(kept), "rejected": rejected}
+        all_gaps = e5_formation.form_gaps(context, candidates, papers,
                                           state["roles"], available_dates=dates)
         eligible = sorted((g for g in all_gaps if g.eligible),
                           key=lambda g: (-g.corroboration_count, g.gap_id))
@@ -223,12 +239,18 @@ def build_graph(deps: EngineDeps, *, until: str | None = None) -> Any:
         for gap in eligible[:deps.profile.e5_max_gaps]:
             quote = evidence[gap.evidence_ids[0]].quote if gap.evidence_ids else gap.statement
             title = papers[gap.source_paper_ids[0]].title if gap.source_paper_ids else ""
+            # Idea-mode guard (b): V11 grounding, as on the evaluation path (gap_rows): a
+            # number or name in a condition must occur in the gap quote or the source text.
+            source_text = (_source_text(gap.source_paper_ids[0])
+                           if deps.idea_mode and gap.source_paper_ids else None)
             sets.append(e5_conditions.form_conditions(context, gap, quote, title, deps.llm,
-                                                      now=context.clock()))
+                                                      now=context.clock(),
+                                                      source_text=source_text))
         frozen_ids = {s.gap_id for s in sets if s.outcome == "frozen"}
         conditions = [c for s in sets for c in s.frozen]
         return {"gaps": [g for g in all_gaps if g.gap_id in frozen_ids],
                 "conditions": conditions, "condition_sets": sets,
+                **({"gap_specificity": specificity} if specificity else {}),
                 "records": [*all_gaps, *[c for s in sets for c in s.records]]}
 
     def closure_node(state: RunState) -> dict[str, Any]:
@@ -356,15 +378,46 @@ def build_graph(deps: EngineDeps, *, until: str | None = None) -> Any:
                 "e6_stats": {"llm_calls": result.llm_calls, "failures": result.failures},
                 "records": [*new.values(), *result.claims]}
 
+    def _fact_relevance(state: RunState, details: dict[str, Any]) -> dict[str, float]:
+        """Scope guard (b): each E7 quote source's passage (its chunk, else the quote) scored
+        by the run's cross-encoder against every claim; the best claim's score is kept. E8
+        hides a FACT whose source scores below `fact_min_relevance`. A feature, not a label."""
+        # Idea-mode guard (e): relevance to the idea as well as to each claim.
+        claims = [c.text for c in state["idea"].claims] + (
+            [state["idea"].text] if deps.idea_mode and state["idea"].text else [])
+        evidence = state["evidence"]
+        texts: dict[str, dict[str, str]] = {}
+        out: dict[str, float] = {}
+        for alias, src in sorted(details.get("sources", {}).items()):
+            ev = evidence.get(src["evidence_id"])
+            passage = src["quote"]
+            if ev is not None:
+                if ev.paper_id not in texts:
+                    texts[ev.paper_id] = {c.chunk_id: c.text
+                                          for c in deps.retriever.paper_chunks(ev.paper_id)}
+                passage = texts[ev.paper_id].get(ev.chunk_id, passage)
+            if claims:
+                out[alias] = round(max(deps.reranker.score(t, [passage])[0] for t in claims), 4)
+        return out
+
     def feasibility_node(state: RunState) -> dict[str, Any]:
         """E7 (Addendum 6 B2): a capped private loop; labels from e7 rules."""
         measurements = deps.measure()
         result = e7_feasibility.assess_feasibility(
             ctx(state), state["idea"], list(state["evidence"].values()), measurements,
-            deps.llm, deps.profile.e7)
+            deps.llm, deps.profile.e7,
+            titles={pid: p.title for pid, p in state["papers"].items() if p.title})
+        if deps.scope_guards or get_settings().scope_guards:
+            result.details["fact_relevance"] = _fact_relevance(state, result.details)
         return {"feasibility": result.profiles, "e7_details": [result.details],
                 "e7_stats": {"llm_calls": result.llm_calls, "failures": result.failures},
                 "measurements": measurements, "records": result.profiles}
+
+    def _guards() -> dict[str, float] | None:
+        st = get_settings()
+        return ({"min_closeness": st.scope_min_closeness,
+                 "min_relevance": st.fact_min_relevance}
+                if deps.scope_guards or st.scope_guards else None)
 
     def report_node(state: RunState) -> dict[str, Any]:
         """E8 (Addendum 6 B3): templated sections over the run's records; the checks decide
@@ -385,7 +438,12 @@ def build_graph(deps: EngineDeps, *, until: str | None = None) -> Any:
             feasibility=state["feasibility"], e7_details=state.get("e7_details", []),
             evaluation_basis=deps.evaluation_basis or {},
             run_info={"run_id": run.run_id, "as_of": run.as_of_date,
-                      "snapshot_id": run.corpus_snapshot_id, "profile": deps.profile.name}))
+                      "snapshot_id": run.corpus_snapshot_id, "profile": deps.profile.name,
+                      **({"label": label}
+                         if (label := deps.report_label or get_settings().report_label)
+                         else {}),
+                      **({"banner": deps.domain_banner} if deps.domain_banner else {})},
+            guards=_guards()))
         return {"report": result.report, "export_allowed": result.export_allowed,
                 "export_message": result.message, "records": [result.report]}
 

@@ -31,6 +31,7 @@ class RunState(TypedDict, total=False):
     e1_method: str
     e1_failure: str | None
     e4_stats: dict[str, Any]
+    gap_specificity: dict[str, Any]   # idea-mode guard (c): kept and rejected gap candidates
     papers: dict[str, PaperRecord]
     roles: list[PaperRole]
     documents: dict[str, Document]

@@ -24,9 +24,13 @@ export function renderResults(main, report, job, { gap = null } = {}) {
     ? `${plural(claims.length, "claim")} checked against earlier work in scope: ${ORDER.filter((l) => counts[l]).map((l) => `${counts[l]} ${l}`).join(" · ")}.`
     : "No claims were extracted from the idea.";
 
+  // The report's header notices: the one domain banner first (routing), then any label and
+  // the out-of-scope line. Shown as the report states them.
+  const notices = (section(report, "Export")[0]?.run?.notices) || [];
   main.innerHTML = `
     <div class="wrap results">
       <h1 class="sr-only">Results</h1>
+      ${notices.length ? `<section class="card run-notices" aria-label="About this run">${notices.map((n) => `<p class="run-notice">${esc(n)}</p>`).join("")}</section>` : ""}
       <section class="card idea-card" aria-labelledby="idea-h">
         <p class="eyebrow" id="idea-h">Idea</p>
         <p class="idea-text clamp" id="idea-text">${esc(idea.text)}</p>

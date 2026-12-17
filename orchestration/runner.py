@@ -148,6 +148,59 @@ def stream_graph(graph: Any, state: dict[str, Any], progress: Callable[[str], No
     return final
 
 
+# Idea-mode guards (docs/DOMAIN_EXPANSION_LOG.md, Phase 4): scope banner and fact relevance
+# (b: V11 condition grounding, c: gap specificity filter, e: facts relevant to the idea).
+IDEA_MODE_GUARDS = "idea-guards-1"
+
+
+def _domain_info(settings: Settings, snapshot_id: str | None) -> dict[str, Any] | None:
+    """The snapshot's domain, whether it is measured, and its one banner line; None for mock
+    runs or when the database cannot say."""
+    if not snapshot_id:
+        return None
+    from engines.e2_corpus.build import load_domains
+    from orchestration.routing import banner, snapshot_domain
+
+    try:
+        domain = snapshot_domain(settings, snapshot_id)
+    except Exception:  # noqa: BLE001 - the banner is informative; a failure leaves it out
+        return None
+    registry = load_domains(settings.domains_file)
+    text, measured = banner(domain, registry)
+    spec = registry.get(domain or "")
+    return {"domain": domain, "domain_id": spec.id if spec else None, "measured": measured,
+            "banner": text, "evidence": _snapshot_evidence(settings, snapshot_id)}
+
+
+def _snapshot_evidence(settings: Settings, snapshot_id: str) -> str | None:
+    """The full-text and abstract-only counts a domain or topic snapshot's manifest records
+    (read from the file, never estimated); None when the manifest has none."""
+    import json
+
+    path = settings.snapshots_dir / snapshot_id / "manifest.json"
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    info = manifest.get("domain_snapshot") or manifest.get("idea_snapshot")
+    if not info or not info.get("papers"):
+        return None
+    return (f"Snapshot evidence: {info['papers']} papers, {info.get('full_text_papers', 0)} "
+            f"with full text, {info.get('abstract_only_papers', 0)} abstract-only "
+            f"(their quotes are checked against the abstract only)"
+            + ("; PDF fetching stopped at its time budget (partial)"
+               if info.get("status") == "partial" else "") + ".")
+
+
+def _build_topic_snapshot(settings: Settings, profile: str, run_id: str, plan: Any, as_of: date,
+                          echo: Callable[[str], None] | None) -> dict[str, Any]:
+    from engines.e2_corpus.idea_snapshot import build_snapshot_for_idea
+    from orchestration.services import make_build_services
+
+    svc = make_build_services(settings, PROFILES[profile], run_id=run_id, echo=echo or print)
+    return build_snapshot_for_idea(svc, plan, as_of)
+
+
 def run_pipeline(*, idea_text: str, as_of: date, profile: str, runs_dir: Path | None = None,
                  mock_corpus_dir: Path | None = None, store_db: bool = True,
                  snapshot_id: str | None = None, real_llm: bool = False,
@@ -156,7 +209,10 @@ def run_pipeline(*, idea_text: str, as_of: date, profile: str, runs_dir: Path | 
                  echo: Callable[[str], None] | None = None,
                  progress: Callable[[str], None] | None = None,
                  should_stop: Callable[[], bool] | None = None,
-                 offline: bool = False, run_id: str | None = None) -> RunOutcome:
+                 offline: bool = False, run_id: str | None = None,
+                 auto_snapshot: bool = False,
+                 stage: Callable[[str], None] | None = None,
+                 domain_override: str | None = None) -> RunOutcome:
     """One workflow run. `progress` gets each finished node's name; `should_stop` is checked
     between nodes (a timeout stops at the next node boundary, raising RunStopped).
     `offline` (B5) answers every LLM call from the cache and uses stored pools only."""
@@ -169,6 +225,28 @@ def run_pipeline(*, idea_text: str, as_of: date, profile: str, runs_dir: Path | 
                       secrets=settings.all_secrets())
     if real_llm and not snapshot_id:
         raise ValueError("--llm real needs --snapshot: the fixture corpus is a mock")
+    routing: dict[str, Any] | None = None
+    route = None
+    if auto_snapshot and real_llm and not offline and idea_id is None:
+        from orchestration.routing import route_snapshot
+        from orchestration.services import make_embedder, make_llm
+
+        embedders: list[Any] = []
+
+        def embed(texts: Any) -> Any:  # loaded only when the embedding fallback is needed
+            if not embedders:
+                embedders.append(make_embedder(settings))
+            return embedders[0].embed(texts)
+
+        route = route_snapshot(
+            settings=settings, idea_text=idea_text, as_of=as_of, profile=profile,
+            requested=snapshot_id, run_id=run_id,
+            llm=make_llm(settings, max_calls=20, command="route-snapshot"),
+            build=lambda plan, when: _build_topic_snapshot(settings, profile, run_id, plan, when,
+                                                           echo),
+            echo=echo or print, stage=stage, override=domain_override, embed=embed)
+        snapshot_id = route.snapshot_id
+        routing = route.as_dict()
     if offline:
         os.environ["HF_HUB_OFFLINE"] = "1"  # local model files only
         os.environ["TRANSFORMERS_OFFLINE"] = "1"
@@ -176,12 +254,28 @@ def run_pipeline(*, idea_text: str, as_of: date, profile: str, runs_dir: Path | 
                                 max_calls=max_calls, pools=real_llm and store_db,
                                 echo=echo, offline=offline) if snapshot_id
             else build_mock_deps(settings, depth, mock_corpus_dir or settings.mock_corpus_dir))
-    try:
-        from eval.gold_loaders import evaluation_basis
+    # Idea mode: a typed idea on a real snapshot (dev ideas, replays and mock runs are not), so
+    # every measured number (dev ideas, eval commands) keeps its path (IDEA_MODE_GUARDS).
+    idea_mode = idea_id is None and snapshot_id is not None
+    domain_info = _domain_info(settings, deps.retriever.snapshot_id if snapshot_id else None)
+    if idea_mode:
+        deps.idea_mode = deps.scope_guards = True
+    if domain_info:
+        deps.domain_banner = domain_info["banner"]
+    if domain_info and not domain_info["measured"]:
+        from orchestration.routing import UNMEASURED_BASIS
 
-        deps.evaluation_basis = evaluation_basis(settings.gold_dev_dir)  # counts only (D1)
-    except (OSError, ValueError) as exc:
-        deps.evaluation_basis = {"unavailable": str(exc)[:100]}
+        deps.evaluation_basis = {"unmeasured": True, "text": UNMEASURED_BASIS
+                                 + (f". {domain_info['evidence']}" if domain_info.get("evidence")
+                                    else ""),
+                                 "domain": domain_info["domain"]}
+    else:
+        try:
+            from eval.gold_loaders import evaluation_basis
+
+            deps.evaluation_basis = evaluation_basis(settings.gold_dev_dir)  # counts only (D1)
+        except (OSError, ValueError) as exc:
+            deps.evaluation_basis = {"unavailable": str(exc)[:100]}
     started_at = utc_now()
 
     with run_context(run_id):
@@ -239,6 +333,10 @@ def run_pipeline(*, idea_text: str, as_of: date, profile: str, runs_dir: Path | 
             "measurements": final.get("measurements", {}),
             "incomplete_gaps": final.get("incomplete_gaps", {}),
             "evaluation_basis": deps.evaluation_basis,
+            **({"snapshot_routing": routing} if routing is not None else {}),
+            **({"domain": domain_info} if domain_info else {}),
+            **({"idea_mode_guards_version": IDEA_MODE_GUARDS,
+                "gap_specificity": final.get("gap_specificity", {})} if idea_mode else {}),
             "llm_usage": deps.usage.records,
         }
         write_run_folder(run_dir, records, summary)

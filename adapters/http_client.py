@@ -7,9 +7,11 @@ stored responses, so cached raw responses never contain keys.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -25,6 +27,9 @@ import httpx
 RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 MAX_BACKOFF_SECONDS = 120.0
 DEFAULT_USER_AGENT = "GapTrace/0.2 (academic research prototype; python-httpx)"
+
+
+CACHE_REPLACE_TRIES = 5
 
 
 class HttpError(RuntimeError):
@@ -88,8 +93,13 @@ class CachedHttp:
                  min_intervals: Mapping[str, float] | None = None,
                  user_agent: str = DEFAULT_USER_AGENT,
                  sleep: Callable[[float], None] = time.sleep,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.monotonic,
+                 max_download_seconds: float = 120.0) -> None:
         self.cache_dir = cache_dir
+        # A binary download (get_bytes: PDFs) is abandoned after this many seconds over all
+        # attempts: the read timeout restarts on every chunk, so a server that trickles bytes
+        # could otherwise hold a run for half an hour (DOMAIN_EXPANSION_LOG Phase 4).
+        self.max_download_seconds = max_download_seconds
         self.client = client or httpx.Client(timeout=timeout, follow_redirects=True,
                                              headers={"User-Agent": user_agent})
         self.max_retries = max_retries
@@ -98,6 +108,8 @@ class CachedHttp:
         self.sleep = sleep
         self.clock = clock
         self._last_request: dict[str, float] = {}
+        self._interval_locks: dict[str, threading.Lock] = {}
+        self._counts_lock = threading.Lock()
         # Hosts answered from the disk cache only: a miss raises without a request (D-114).
         self.offline_hosts: set[str] = set()
         self.request_counts: Counter[str] = Counter()  # network requests (retries included)
@@ -133,8 +145,13 @@ class CachedHttp:
                                   "body": response.text})
         return TextResult(response.text, response.status_code, False, fetched_at)
 
-    def get_bytes(self, url: str, *, headers: Mapping[str, str] | None = None) -> BytesResult:
-        response = self._send("GET", url, None, None, headers)
+    def get_bytes(self, url: str, *, headers: Mapping[str, str] | None = None,
+                  max_seconds: float | None = None) -> BytesResult:
+        """`max_seconds` (default `max_download_seconds`) bounds the download over all
+        attempts."""
+        cap = self.max_download_seconds if max_seconds is None else max_seconds
+        response = self._send("GET", url, None, None, headers,
+                              deadline=time.monotonic() + cap, cap=cap)
         return BytesResult(response.content, response.status_code,
                            response.headers.get("Content-Type", ""), str(response.url))
 
@@ -163,15 +180,23 @@ class CachedHttp:
         return JsonResult(data, response.status_code, False, fetched_at)
 
     def _send(self, method: str, url: str, params: Mapping[str, Any] | None, body: Any,
-              headers: Mapping[str, str] | None) -> httpx.Response:
+              headers: Mapping[str, str] | None,
+              deadline: float | None = None, cap: float | None = None) -> httpx.Response:
         host = urlsplit(url).hostname or ""
         last_status: int | None = None
         for attempt in range(self.max_retries + 1):
+            if deadline is not None and time.monotonic() > deadline:
+                raise HttpError(url, last_status, f"download abandoned after "
+                                f"{cap or self.max_download_seconds:.0f}s")
             self._respect_interval(host)
-            self.request_counts[host] += 1
+            with self._counts_lock:
+                self.request_counts[host] += 1
             try:
-                response = self.client.request(method, url, params=params, json=body,
-                                               headers=dict(headers or {}))
+                response = (self.client.request(method, url, params=params, json=body,
+                                                headers=dict(headers or {}))
+                            if deadline is None else
+                            self._stream(method, url, params, headers, deadline,
+                                         cap or self.max_download_seconds))
             except httpx.TransportError as exc:
                 last_status = None
                 if attempt == self.max_retries:
@@ -193,19 +218,44 @@ class CachedHttp:
             self.sleep(min(MAX_BACKOFF_SECONDS, delay))
         raise HttpError(url, last_status, "request failed")
 
+    def _stream(self, method: str, url: str, params: Mapping[str, Any] | None,
+                headers: Mapping[str, str] | None, deadline: float,
+                cap: float) -> httpx.Response:
+        """The body read in chunks, abandoned once `deadline` passes."""
+        with self.client.stream(method, url, params=params,
+                                headers=dict(headers or {})) as r:
+            buf = bytearray()
+            for chunk in r.iter_bytes():
+                buf += chunk
+                if time.monotonic() > deadline:
+                    raise HttpError(url, r.status_code, f"download abandoned after "
+                                    f"{cap:.0f}s (body still arriving)")
+            # The bytes are already decoded, so the transfer headers no longer apply: kept,
+            # a "Content-Encoding: gzip" body was decoded twice (DecodingError, step-4 rerun).
+            plain = [(k, v) for k, v in r.headers.multi_items()
+                     if k.lower() not in ("content-encoding", "content-length",
+                                          "transfer-encoding")]
+            return httpx.Response(r.status_code, headers=plain, content=bytes(buf),
+                                  request=r.request)
+
     def _backoff(self, attempt: int) -> float:
         return min(MAX_BACKOFF_SECONDS, self.backoff_seconds * 2 ** attempt)
 
     def _respect_interval(self, host: str) -> None:
+        """Per-host spacing. Threads of one process (concurrent PDF fetching) share it: the
+        check, the wait and the stamp happen under one lock per host."""
         interval = next((v for h, v in self.min_intervals.items()
                          if host == h or host.endswith("." + h)), None)
         if interval is None:
             return
-        last = self._last_request.get(host)
-        now = self.clock()
-        if last is not None and now - last < interval:
-            self.sleep(interval - (now - last))
-        self._last_request[host] = self.clock()
+        with self._counts_lock:
+            lock = self._interval_locks.setdefault(host, threading.Lock())
+        with lock:
+            last = self._last_request.get(host)
+            now = self.clock()
+            if last is not None and now - last < interval:
+                self.sleep(interval - (now - last))
+            self._last_request[host] = self.clock()
 
     @staticmethod
     def _key(method: str, url: str, params: Mapping[str, Any], body: Any) -> str:
@@ -220,14 +270,28 @@ class CachedHttp:
     def _cache_get(self, key: str) -> dict[str, Any] | None:
         if self.cache_dir is None or not self._path(key).exists():
             return None
-        data: dict[str, Any] = json.loads(self._path(key).read_text(encoding="utf-8"))
+        try:
+            data: dict[str, Any] = json.loads(self._path(key).read_text(encoding="utf-8"))
+        except (OSError, ValueError):  # another process is replacing it: a cache miss
+            return None
         return data
 
     def _cache_put(self, key: str, entry: dict[str, Any]) -> None:
+        """Atomic write. Several processes share the cache (a run, the UI, a corpus build),
+        so the temporary name is per process and thread, and on Windows a replace that meets
+        a reader retries briefly; if it still fails the entry is not cached (the response is
+        already in hand), instead of failing the caller."""
         if self.cache_dir is None:
             return
         path = self._path(key)
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
+        tmp = path.with_name(f"{path.stem}.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(entry, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, path)
+        for attempt in range(CACHE_REPLACE_TRIES):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                time.sleep(0.05 * (attempt + 1))
+        with contextlib.suppress(OSError):
+            tmp.unlink()

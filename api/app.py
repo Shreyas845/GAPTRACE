@@ -31,6 +31,9 @@ class SubmitBody(BaseModel):
     profile: Literal["fast", "full"] = "fast"
     mode: Literal["real", "offline", "mock"] = "offline"
     max_calls: int | None = Field(default=None, ge=1, le=2000)
+    # Typed live ideas: "auto" routes by E1's domain label; a registry domain name or "topic"
+    # overrides it (orchestration/routing.py).
+    domain: str = Field(default="auto", max_length=40, pattern=r"^[a-z_]+$")
 
     @model_validator(mode="after")
     def one_idea(self) -> SubmitBody:
@@ -45,6 +48,15 @@ def create_app(manager: JobManager, *, defaults: dict[str, Any] | None = None,
     empty with a note."""
     app = FastAPI(title="GapTrace (local)", docs_url=None, redoc_url=None)
     app.mount("/ui", StaticFiles(directory=STATIC / "ui"), name="ui")
+
+    @app.middleware("http")
+    async def revalidate_ui(request: Any, call_next: Any) -> Any:
+        # The UI's ES modules are otherwise cached heuristically, so a browser kept serving
+        # old scripts after a UI change. no-cache still uses the ETag (a 304 when unchanged).
+        response = await call_next(request)
+        if request.url.path == "/" or request.url.path.startswith("/ui/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
     extras: dict[str, dict[str, Any]] = {}  # job_id -> additive fields, computed once
 
     def job_or_404(job_id: str) -> Any:
@@ -104,6 +116,12 @@ def create_app(manager: JobManager, *, defaults: dict[str, Any] | None = None,
 
     @app.get("/api/runs/{job_id}/export/{fmt}")
     def export(job_id: str, fmt: Literal["md", "pdf"]) -> FileResponse:
+        if manager.get(job_id) is None:
+            # Jobs live in memory: after a restart, serve the finished run's folder (the same
+            # export gate as the stored-run player). Unknown IDs still get 404.
+            run_id = manager.run_for_job(job_id)
+            if run_id is not None:
+                return stored_export(run_id, fmt)
         job = job_or_404(job_id)
         if job.outcome is None:
             raise HTTPException(409, f"job is {job.status}; no report yet")

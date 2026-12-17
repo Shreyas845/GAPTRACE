@@ -102,8 +102,8 @@ const VIEWS = {
         <dl class="facts">
           <dt>Papers by role</dt><dd>${kv(land.papers_by_role)}</dd>
           <dt>Papers by year</dt><dd>${kv(land.papers_by_year)}</dd>
-          <dt>Coverage</dt><dd>${kv(land.coverage)}</dd>
-          ${snap.snapshot_id ? `<dt>Snapshot</dt><dd><span class="mono">${esc(snap.snapshot_id)}</span> · ${fmtNum(snap.papers)} papers (${fmtNum(snap.gold_forced_papers ?? 0)} gold-forced) · version <span class="mono">${esc(snap.version)}</span></dd>` : ""}
+          <dt>Papers matched in this run (all roles)</dt><dd>${kv(land.coverage)}</dd>
+          ${snap.snapshot_id ? `<dt>Snapshot</dt><dd><span class="mono">${esc(snap.snapshot_id)}</span> · ${fmtNum(snap.papers)} papers in snapshot (${fmtNum(snap.gold_forced_papers ?? 0)} gold-forced) · version <span class="mono">${esc(snap.version)}</span></dd>` : ""}
           ${snap.source_mix ? `<dt>Sources</dt><dd>${kv(snap.source_mix)}</dd>` : ""}
           ${snap.open_access ? `<dt>Open access</dt><dd>${fmtNum(snap.open_access.papers)} papers (${Math.round(100 * snap.open_access.share)}%), ${esc(snap.open_access.definition || "")}</dd>` : ""}
           ${snap.top_terms_tfidf ? `<dt>Top terms</dt><dd>${snap.top_terms_tfidf.map((t) => esc(t.term)).join(", ")}</dd>` : ""}

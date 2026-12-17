@@ -129,6 +129,14 @@ class Settings(BaseSettings):
     # D-188: the dense step of closure-pool passages. "exact" filters to the pool first and
     # ranks by exact distance; "ann" is the pre-D-188 query (HNSW may truncate it).
     pool_search: Literal["exact", "ann"] = "exact"
+    # Scope guards (docs/PROPOSAL_SCOPE_GUARDS.md; off by default, so stored runs, replays and
+    # tests are unchanged). Thresholds are cross-encoder scores, calibrated from past runs in
+    # runs/eval_scope/calibration.json (scripts/calibrate_scope_guards.py).
+    scope_guards: bool = False
+    scope_min_closeness: float = -6.5
+    fact_min_relevance: float = -9.5
+    # Extra line printed at the top of the report header (empty: none).
+    report_label: str = ""
 
     @property
     def depth(self) -> DepthProfile:

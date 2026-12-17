@@ -278,3 +278,28 @@ def test_a_stored_run_keeps_its_export_refusal_and_bad_ids_are_404(tmp_path: Pat
     for bad in ("R-unknown", "..", "R-01TESTSTORED0000000000000B", "jobs"):
         assert c.get(f"/api/stored-runs/{bad}").status_code == 404
         assert c.get(f"/api/stored-runs/{bad}/report").status_code == 404
+
+
+def test_exports_still_download_after_a_server_restart(tmp_path: Path) -> None:
+    """Jobs live in memory. A finished job writes runs/jobs/<job_id>.run, so after a restart
+    the job ID still downloads both files (the page used to save a 404 JSON body)."""
+    write_stored_run(tmp_path, STORED_ID, allowed=True)
+
+    def done(**kw: Any) -> Any:
+        return SimpleNamespace(run_id=STORED_ID, run_dir=tmp_path / STORED_ID,
+                               report=make_report(), export_allowed=True,
+                               export_message="Export allowed.", summary={"llm_calls": {}})
+
+    c, _ = client(tmp_path, runner=done)
+    job_id = wait(c, c.post("/api/runs", json={"as_of": "2026-12-01", "idea_text": "x",
+                                               "mode": "mock"}).json()["job_id"])["job_id"]
+    assert (tmp_path / "jobs" / f"{job_id}.run").read_text(encoding="utf-8") == STORED_ID
+    restarted, _ = client(tmp_path)          # a new server: no jobs in memory
+    md = restarted.get(f"/api/runs/{job_id}/export/md")
+    pdf = restarted.get(f"/api/runs/{job_id}/export/pdf")
+    assert md.status_code == 200 and md.text == "# stored report"
+    assert md.headers["content-type"].startswith("text/markdown")
+    assert md.headers["content-disposition"].startswith("attachment")
+    assert pdf.status_code == 200 and pdf.headers["content-type"] == "application/pdf"
+    assert pdf.headers["content-disposition"].startswith("attachment")
+    assert restarted.get("/api/runs/R-unknown/export/pdf").status_code == 404

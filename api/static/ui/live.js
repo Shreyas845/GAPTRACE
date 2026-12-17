@@ -21,6 +21,7 @@ const NODES = [
 const PLAIN = {
   e1_idea: "Turning the idea into claims and search queries.",
   e2_discover: "Searching the corpus snapshot for papers related to the idea.",
+  e2_corpus: "The idea is outside the collected domains, so a corpus for its topic is being built from OpenAlex, Semantic Scholar and arXiv. This takes several minutes.",
   e4_extract: "Reading those papers and extracting quotes, each checked against the source text.",
   e5_form: "Finding gaps the papers state and freezing the conditions that would close them.",
   e2_closure: "Collecting later papers that could close each gap.",
@@ -95,6 +96,8 @@ function nodeState(node, job) {
   const done = node.steps.filter((s) => job.steps_done.includes(s)).length;
   if (done === node.steps.length) return "done";
   if (node.steps.includes(job.step) && job.status === "running") return "active";
+  // Routing builds a topic corpus before E2 discovery (not a workflow node of its own).
+  if (job.step === "e2_corpus" && node.e === "E2" && job.status === "running") return "active";
   return done ? "active" : "todo";
 }
 

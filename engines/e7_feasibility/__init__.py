@@ -11,8 +11,9 @@ The weight-memory conclusion is computed by `rules`, not the LLM.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -79,9 +80,28 @@ def _feedback(rejected: Sequence[Item]) -> str:
             "it HYPOTHESIS.\n" + "\n".join(lines) + "\n")
 
 
+_ALIAS = re.compile(r"\b(?:(?:the\s+)?(?:study|paper|source|quote)\s+)?(q\d+)\b",
+                    re.IGNORECASE)
+
+
+def name_sources(text: str, alias: Mapping[str, EvidenceRecord],
+                 titles: Mapping[str, str]) -> str:
+    """The model sometimes writes the prompt's quote alias into its text ("study q11 achieved
+    ..."). Readers cannot resolve q11, so each alias becomes the paper's title in quotes. Text
+    only: the item's `source` (what validation checks) is unchanged."""
+    def sub(m: re.Match[str]) -> str:
+        e = alias.get(m.group(1).lower())
+        title = titles.get(e.paper_id) if e is not None else None
+        if not title:
+            return m.group(0)
+        named = f'the paper "{title}"'
+        return named[0].upper() + named[1:] if m.group(0)[0].isupper() else named
+    return _ALIAS.sub(sub, text)
+
+
 def assess_feasibility(ctx: EngineContext, idea: IdeaProfile, evidence: Sequence[EvidenceRecord],
                        measurements: Mapping[str, Mapping[str, Any]], llm: LLMClient,
-                       s: E7Settings) -> E7Output:
+                       s: E7Settings, titles: Mapping[str, str] | None = None) -> E7Output:
     out = E7Output()
     prompt = load_prompt(*PROMPT)
     quotes = _quotes(evidence, s.max_quotes)
@@ -125,6 +145,8 @@ def assess_feasibility(ctx: EngineContext, idea: IdeaProfile, evidence: Sequence
         if not rejected:
             break
         feedback = _feedback(rejected)
+    if titles:
+        validated = [replace(i, text=name_sources(i.text, alias, titles)) for i in validated]
     items = [*validated, *weight_memory_conclusions(validated, sources, vram_key="m:vram_gb")]
     out.items = items
     ratings = dimension_ratings(items, DIMENSIONS)

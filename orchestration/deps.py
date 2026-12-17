@@ -72,6 +72,12 @@ class EngineDeps:
     pools: PoolProvider | None = None
     measure: Callable[[], dict[str, dict[str, Any]]] = fixture_measurements
     evaluation_basis: dict[str, Any] | None = None
+    # Set by the runner: idea mode (typed idea on a real snapshot) turns the idea-mode guards
+    # on; domain_banner is the one domain line printed above the report (routing.banner).
+    scope_guards: bool = False
+    report_label: str = ""
+    idea_mode: bool = False
+    domain_banner: str = ""
 
 
 def _mock_llm(settings: Settings, usage: UsageLog) -> LLMClient:

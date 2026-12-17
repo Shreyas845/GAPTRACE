@@ -65,7 +65,7 @@ from engines.e2_corpus.build import (
 from engines.e2_corpus.chunking import CHUNKER_VERSION
 from engines.e2_corpus.date_store import load_available_dates, resolve_dates
 from engines.e2_corpus.dates import RESOLVER_VERSION
-from engines.e2_corpus.dedup import CanonicalPaper, dedup
+from engines.e2_corpus.dedup import CanonicalPaper, dedup, has_paper_id
 from engines.e2_corpus.parse import PARSER_VERSION
 
 POOL_VERSION = "pool-2"  # pool-1 + key-term queries, citer search, source records (D-138)
@@ -326,7 +326,14 @@ def build_gap_pool(svc: BuildServices, reranker: Reranker, req: PoolRequest) -> 
     st = BuildState(echo=svc.echo, http=svc.http, hosts=provider_hosts(svc))
     found, queries, skips, work_ids = _collect(svc, req, st, start, end)
     per_source = Counter(label.split(":")[0] for _, label in found)
-    canon = [c for c in dedup([p for p, _ in found]) if c.paper_id != req.source.paper_id]
+    # A merged record with no DOI, no arXiv ID and no year has no paper ID; it used to raise
+    # here and leave the whole gap without a verdict (DOMAIN_EXPANSION_LOG Phase 4a). Only
+    # such records are dropped, so every pool that built before is unchanged.
+    merged = dedup([p for p, _ in found])
+    no_id = [c for c in merged if not has_paper_id(c)]
+    if no_id:
+        st.counts["pool_records_without_id"] += len(no_id)
+    canon = [c for c in merged if has_paper_id(c) and c.paper_id != req.source.paper_id]
     label_of = {p.source_key: label for p, label in found}
     sources = {c.paper_id: sorted({label_of[r.source_key].split(":")[0] for r in c.records
                                    if r.source_key in label_of}) for c in canon}

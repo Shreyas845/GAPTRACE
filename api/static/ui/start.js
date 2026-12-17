@@ -49,6 +49,7 @@ export async function renderStart(main) {
             <div class="opts-grid">
               <label>As of <input type="date" id="as-of" required></label>
               <label>Snapshot <input type="text" id="snapshot" spellcheck="false" autocomplete="off"></label>
+              <label>Domain <select id="domain"><option value="auto">Auto (E1 label, then similarity)</option></select></label>
               <fieldset><legend>Typed ideas run</legend>
                 <label><input type="radio" name="mode" value="real" checked> Live (private calls: Groq or a local model)</label>
                 <label><input type="radio" name="mode" value="mock"> Mock (fixture corpus, never exported)</label>
@@ -87,6 +88,9 @@ export async function renderStart(main) {
   try { cfg = await api.config(); } catch { /* the form still works with typed values */ }
   $("#as-of").value = cfg.as_of || "2026-12-01";
   $("#snapshot").value = cfg.snapshot || "";
+  $("#domain").insertAdjacentHTML("beforeend", (cfg.domains || []).map((d) =>
+    `<option value="${esc(d.name)}">${esc(d.id)} ${esc(d.label)}${d.measured ? "" : " (unmeasured)"}</option>`).join("")
+    + `<option value="topic">Topic snapshot for this idea</option>`);
   const known = new Set(cfg.idea_ids || []);
   const demos = DEMOS.filter((d) => !cfg.idea_ids || known.has(d.id));
   $("#examples").insertAdjacentHTML("beforeend", demos.map((d) => `
@@ -145,7 +149,8 @@ export async function renderStart(main) {
     const mode = document.querySelector("input[name=mode]:checked").value;
     const snapshot = $("#snapshot").value.trim() || null;
     if (mode === "real" && !snapshot) { toast("A live run needs a snapshot (Options)."); return; }
-    launch({ idea_text: text, as_of: $("#as-of").value, snapshot: mode === "mock" ? null : snapshot, mode },
+    launch({ idea_text: text, as_of: $("#as-of").value, snapshot: mode === "mock" ? null : snapshot, mode,
+      domain: $("#domain").value || "auto" },
       firstWords(text));
   });
 }

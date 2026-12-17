@@ -64,6 +64,55 @@ class ReportInputs:
     e7_details: Sequence[Mapping[str, Any]]
     evaluation_basis: Mapping[str, Any] = field(default_factory=dict)
     run_info: Mapping[str, Any] = field(default_factory=dict)
+    # Scope guards (docs/PROPOSAL_SCOPE_GUARDS.md): {"min_closeness", "min_relevance"}, or
+    # None (the default) for the unguarded report.
+    guards: Mapping[str, float] | None = None
+
+
+OUT_OF_SCOPE = "Idea appears outside this snapshot's domain"
+
+
+def _scope(inp: ReportInputs) -> dict[str, Any] | None:
+    """Guard (a): out of scope when no claim's closest-paper score (E6 `closest_score`)
+    reaches `min_closeness`. A claim without a score counts as below it."""
+    if inp.guards is None:
+        return None
+    scores = [d.get("closest_score") for d in inp.e6_details]
+    known = [x for x in scores if isinstance(x, (int, float))]
+    best = max(known) if known else None
+    out = best is None or best < inp.guards["min_closeness"]
+    closest = {p for c in inp.claims for p in c.closest_work_ids}
+    return {"out_of_scope": out, "best_closeness": best,
+            "min_closeness": inp.guards["min_closeness"], "closest_papers": closest}
+
+
+def _dropped_facts(inp: ReportInputs) -> dict[str, dict[str, Any]]:
+    """Guard (b), and (a)'s feasibility rule: a paper-quote FACT is hidden when its source
+    passage scores below `min_relevance` against every claim, or, when the idea is out of
+    scope, when its paper is not among the claims' closest work. Keyed by item ID."""
+    scope = _scope(inp)
+    if scope is None or not inp.e7_details:
+        return {}
+    d = inp.e7_details[0]
+    sources, rel = d.get("sources", {}), d.get("fact_relevance", {})
+    thr = inp.guards["min_relevance"] if inp.guards else 0.0
+    out: dict[str, dict[str, Any]] = {}
+    for it in d.get("items", []):
+        src = it.get("source")
+        if it["label"] != "FACT" or src not in sources:
+            continue
+        score = rel.get(src)
+        reasons = []
+        if score is None or score < thr:
+            reasons.append(f"source passage relevance {score if score is not None else 'n/a'}"
+                           f" < {thr}")
+        if scope["out_of_scope"] and sources[src]["paper_id"] not in scope["closest_papers"]:
+            reasons.append("idea out of scope and the source paper is not closest work")
+        if reasons:
+            out[it["id"]] = {"item_id": it["id"], "dimension": it["dimension"], "source": src,
+                             "paper_id": sources[src]["paper_id"], "relevance": score,
+                             "reasons": reasons}
+    return out
 
 
 class _Writer:
@@ -178,10 +227,16 @@ def _feasibility_section(inp: ReportInputs, w: _Writer) -> list[dict[str, Any]]:
     d = inp.e7_details[0]
     sources = d.get("sources", {})
     measurements = d.get("measurements", {})
+    dropped = _dropped_facts(inp)
+    kept_paper_facts = sum(1 for it in d.get("items", []) if it["label"] == "FACT"
+                           and it.get("source") in sources and it["id"] not in dropped)
+    none_relevant = bool(dropped) and kept_paper_facts == 0
     out = []
     for dim, rating in d.get("ratings", {}).items():
         rows = []
         for it in (i for i in d.get("items", []) if i["dimension"] == dim):
+            if it["id"] in dropped:
+                continue
             row: dict[str, Any] = {"id": it["id"], "label": it["label"],
                                    "text": w.say(it["text"]), "origin": it.get("origin"),
                                    "proposed_label": it.get("proposed_label"),
@@ -195,8 +250,12 @@ def _feasibility_section(inp: ReportInputs, w: _Writer) -> list[dict[str, Any]]:
             elif it["label"] == "FACT" and src in measurements:
                 row["measurement"] = {"key": src, **measurements[src]}
             rows.append(row)
+        hidden = sum(1 for x in dropped.values() if x["dimension"] == dim)
+        note = (f" (Rated before {hidden} fact(s) were hidden by the scope guards"
+                + ("; no relevant evidence in this corpus" if none_relevant else "")
+                + "; see Limits.)" if hidden else "")
         out.append({"dimension": dim, "rating": rating["rating"],
-                    "rationale": w.say(rating["rationale"]), "items": rows})
+                    "rationale": w.say(rating["rationale"] + note), "items": rows})
     return out
 
 
@@ -221,8 +280,25 @@ def _limits_section(inp: ReportInputs, w: _Writer) -> list[dict[str, Any]]:
             items.append({"kind": "demoted_items", "count": len(demoted), "text": w.say(
                 f"{len(demoted)} feasibility item(s) were proposed as facts or conclusions "
                 "without a checkable source and are shown as hypotheses.")})
+    scope = _scope(inp)
+    if scope is not None:
+        best = scope["best_closeness"]
+        items.append({"kind": "scope_check", "out_of_scope": scope["out_of_scope"],
+                      "best_closeness": best, "min_closeness": scope["min_closeness"],
+                      "text": w.say(
+            f"Scope check: the best closest-paper score over all claims is "
+            f"{'n/a' if best is None else round(best, 2)} (cross-encoder; threshold "
+            f"{scope['min_closeness']}); "
+            + ("the idea appears outside this snapshot's domain." if scope["out_of_scope"]
+               else "at least one claim has related work in the snapshot."))})
+        for x in _dropped_facts(inp).values():
+            items.append({"kind": "dropped_fact", **x, "text": w.say(
+                f"Feasibility FACT {x['item_id']} ({x['dimension']}) was hidden: "
+                f"{'; '.join(x['reasons'])} (source {x['source']}, paper {x['paper_id']}).")})
     basis = dict(inp.evaluation_basis)
-    if basis:
+    if basis.get("unmeasured"):
+        items.append({"kind": "evaluation_basis", **basis, "text": w.say(str(basis["text"]))})
+    elif basis:
         items.append({"kind": "evaluation_basis", **basis, "text": w.say(
             f"Evaluation basis (dev gold set): {basis.get('rows', '?')} gap rows, "
             f"{basis.get('human_verified', '?')} HUMAN_VERIFIED, {basis.get('ai_drafted', '?')} "
@@ -271,8 +347,22 @@ def build_report(ctx: EngineContext, inp: ReportInputs) -> ReportResult:
         problems.append(f"{len(violations)} wording violation(s)")
     allowed = not problems
     message = "Export allowed." if allowed else "Export refused: " + "; ".join(problems) + "."
+    run_info = dict(inp.run_info)
+    notices = [str(run_info.pop("banner"))] if run_info.get("banner") else []
+    if run_info.get("label"):
+        notices.append(str(run_info.pop("label")))
+    scope = _scope(inp)
+    if scope is not None and scope["out_of_scope"]:
+        notices.append(OUT_OF_SCOPE)
+    if notices:
+        run_info["notices"] = notices
+        bad = lint_wording(notices)
+        if bad:
+            violations = [*violations, *bad]
+            allowed = False
+            message = "Export refused: " + f"{len(bad)} wording violation(s) in the header."
     sections.append({"title": "Export", "items": [{"allowed": allowed, "message": message,
-                                                   "run": dict(inp.run_info)}]})
+                                                   "run": run_info}]})
     report = Report(report_id=report_id(ctx.run_id), sections=sections,
                     citation_checks=citation_checks, wording_violations=violations,
                     export_paths=[], **ctx.prov(ENGINE, VERSION))
@@ -294,6 +384,8 @@ def render_markdown(report: Report) -> str:
     s = {sec["title"]: sec["items"] for sec in report.sections}
     out = [f"# GapTrace report {report.report_id}", ""]
     run = (s.get("Export") or [{}])[0].get("run", {})
+    for notice in run.get("notices", []):
+        out += [f"**{notice}**", ""]
     if run:
         out += [f"Run {run.get('run_id')}; as of {run.get('as_of')}; snapshot "
                 f"{run.get('snapshot_id')}; profile {run.get('profile')}.", ""]
@@ -307,6 +399,14 @@ def render_markdown(report: Report) -> str:
     out += ["## 2. Landscape", ""]
     for land in s.get("Landscape", []):
         for key, value in land.items():
+            if key == "coverage" and isinstance(value, Mapping):
+                # Every paper with a role in this run (competitors, gap sources and closure
+                # candidates from the gap pools), not the snapshot's membership.
+                value = {"papers matched in this run (all roles)": value.get("papers"),
+                         **{k: v for k, v in value.items() if k != "papers"}}
+            elif key == "snapshot" and isinstance(value, Mapping) and "papers" in value:
+                value = {"papers in snapshot": value["papers"],
+                         **{k: v for k, v in value.items() if k != "papers"}}
             out.append(f"- {key}: {value}")
     out += ["", "## 3. Gap verdicts", ""]
     for g in s.get("Gap verdicts", []):

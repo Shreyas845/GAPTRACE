@@ -75,6 +75,12 @@ class CanonicalPaper:
         return f"paper:{self.paper_id}"
 
 
+def has_paper_id(c: CanonicalPaper) -> bool:
+    """Whether contracts.ids.paper_id can key this merged record: a DOI, an arXiv ID, or a
+    title and a year. Some provider search results have none of them."""
+    return bool(c.doi or c.arxiv_id or (c.title and c.year is not None))
+
+
 def _ids(p: ScholarlyPaper) -> tuple[str | None, str | None]:
     """(non-arXiv DOI, arXiv id) for conflict checks."""
     doi = normalize_doi(p.doi)

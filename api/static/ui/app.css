@@ -470,3 +470,8 @@ details[open] > summary .chev { transform: rotate(90deg); }
   .tl { --cols: minmax(0, 1fr) minmax(0, 1fr) 180px 28px; }
   .nodes { grid-template-columns: repeat(4, minmax(0, 1fr)); row-gap: var(--s-4); }
 }
+
+/* Run notices: the domain banner and any scope line, above the results (routing). */
+.run-notices { padding: 12px 16px; border-left: 3px solid var(--accent); }
+.run-notice { margin: 0; font-weight: 600; }
+.run-notice + .run-notice { margin-top: 6px; }
