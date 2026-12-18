@@ -88,7 +88,7 @@ def test_the_time_cap_bounds_each_file(tmp_path: Path) -> None:
                     policy)
     # The first location used the whole cap, so the second was never tried.
     assert out.status == "failed" and [u for u, _ in http.calls] == ["https://sleepy.example/a.pdf"]
-    assert http.calls[0][1] is not None and http.calls[0][1] <= 0.05
+    assert http.calls[0][1] is not None and http.calls[0][1] <= 0.05 + 1e-6  # float rounding
 
 
 def test_the_cap_reaches_the_http_client(tmp_path: Any) -> None:

@@ -5,6 +5,7 @@ E1 -> E2 discover -> E4 -> E5 form (gaps, frozen conditions) -> E2 closure retri
 E2 closure retrieval] -> E3 -> (E6 || E7) -> E8.
 """
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -58,6 +59,8 @@ class E4Run:
     chunks: dict[str, Chunk]
     stats: dict[str, Any]
 
+
+_CITATION_MARKER = re.compile(r"\[\s*\d+(?:\s*[,;\u2013-]\s*\d+)*\s*\]")
 
 def _role_papers(roles: Sequence[PaperRole], role: str, limit: int) -> list[str]:
     return list(dict.fromkeys(r.paper_id for r in roles if r.role == role))[:limit]
@@ -209,8 +212,11 @@ def build_graph(deps: EngineDeps, *, until: str | None = None) -> Any:
         return {}
 
     def _source_text(paper_id: str) -> str:
-        """The source paper's stored text (full text, else its abstract chunk), joined."""
-        return "\n".join(c.text for c in deps.retriever.paper_chunks(paper_id))
+        """The source paper's stored text (full text, else its abstract chunk), joined, with
+        citation markers such as [1] or [3, 7-9] removed: otherwise any small number in a
+        drafted condition ("epsilon <= 1") counted as grounded by a reference marker."""
+        text = "\n".join(c.text for c in deps.retriever.paper_chunks(paper_id))
+        return _CITATION_MARKER.sub(" ", text)
 
     def form_node(state: RunState) -> dict[str, Any]:
         """E5 Part A and B: gaps from verified GAP_SOURCE evidence, then conditions drafted,
@@ -227,10 +233,25 @@ def build_graph(deps: EngineDeps, *, until: str | None = None) -> Any:
             gap_like = [(e.evidence_id, e.quote) for e in candidates
                         if e.evidence_type in e5_formation.GAP_TYPES]
             kept, rejected = gap_specificity.filter_texts(gap_like)
+            # Idea-mode feature (f): each remaining candidate's quote scored against the idea
+            # text with the run's cross-encoder, logged only. Dropping below the fact-relevance
+            # threshold was tried on 18 Dec (R-01MA3JN4ZMDRD62BJSZGY5MGK0) and removed every
+            # gap: that threshold was calibrated on passages, and single sentences score lower.
+            # It stays a logged feature until a gap-level threshold is calibrated on probes.
+            idea_text = state["idea"].text or ""
+            relevance: dict[str, float] = {}
+            if idea_text:
+                for eid, quote in gap_like:
+                    if eid not in kept:
+                        continue
+                    score = round(float(deps.reranker.score(idea_text, [quote])[0]), 4)
+                    relevance[eid] = score
             drop = {r["id"] for r in rejected}
             candidates = [e for e in candidates if e.evidence_id not in drop]
             specificity = {"version": gap_specificity.VERSION, "candidates": len(gap_like),
-                           "kept": len(kept), "rejected": rejected}
+                           "kept": len(kept), "rejected": rejected,
+                           "topic_relevance": relevance,
+                           "topic_min_relevance": get_settings().fact_min_relevance}
         all_gaps = e5_formation.form_gaps(context, candidates, papers,
                                           state["roles"], available_dates=dates)
         eligible = sorted((g for g in all_gaps if g.eligible),

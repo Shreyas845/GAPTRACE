@@ -159,3 +159,33 @@ def test_a_gzip_encoded_download_is_decoded_once(tmp_path: Any) -> None:
         headers={"Content-Encoding": "gzip", "Content-Type": "application/pdf"})))
     http = CachedHttp(tmp_path, client=client, max_retries=0)
     assert http.get_bytes("https://gz.example.org/a.pdf").content == body
+
+
+@pytest.mark.parametrize("text", [
+    "There are several potential variations of the proposed network architecture that can be "
+    "investigated and validated as a future work.",
+    "More extensive cancer image datasets are needed to avoid overfitting/underfitting.",
+    "Further research is needed to validate the proposed scoring approach in practice.",
+])
+def test_open_ended_future_work_is_not_a_gap(text: str) -> None:
+    from engines.e5_verify.formation.specificity import check
+
+    result = check(text)
+    assert not result.kept and result.reason.startswith("open-ended future work")
+
+
+def test_open_ended_future_work_naming_something_concrete_is_kept() -> None:
+    from engines.e5_verify.formation.specificity import check
+
+    assert check("We leave further investigation to future work: a distribution shift between "
+                 "BCDR and INbreast in contrast and lesion size remains unexplored.").kept
+
+
+def test_citation_markers_do_not_ground_a_number() -> None:
+    from engines.e5_verify.conditions import ungrounded_qualifiers
+    from orchestration.graph import _CITATION_MARKER
+
+    source = "Differential privacy [1] protects GAN training [3, 7-9]."
+    assert ungrounded_qualifiers("trains a GAN with epsilon <= 1", source) == []
+    assert ungrounded_qualifiers("trains a GAN with epsilon <= 1",
+                                 _CITATION_MARKER.sub(" ", source)) == ["1"]

@@ -13,7 +13,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-VERSION = "gap-specificity/0.1"
+VERSION = "gap-specificity/0.2"
 MIN_SPECIFIC_TERMS = 3          # specific content words needed
 MIN_SPECIFIC_WITH_MARKER = 2    # ... or this many plus one technical marker
 
@@ -45,6 +45,17 @@ well were what when where whether which while who will with within without work 
 challenge challenges challenging limitation limitations limited lack lacking gap gaps open
 """.split())
 
+# 0.2: open-ended future-work templates. A sentence matching one is a gap only when it also
+# names something concrete (a technical marker such as a dataset or model name). Written from
+# sentences seen in the 17-18 Dec smoke runs across domains, not from gold rows.
+GENERIC_FUTURE = re.compile(
+    r"\b(?:several|many|other|different|possible|potential)\s+(?:potential\s+|possible\s+)?"
+    r"(?:variations?|variants?|extensions?|modifications?|improvements?)\b"
+    r"|\bmore\s+(?:\w+\s+){0,3}(?:data|datasets?|samples|images)\s+(?:\w+\s+){0,2}"
+    r"(?:needed|required|necessary)\b"
+    r"|\b(?:further|more|additional)\s+(?:investigation|research|studies|study|work|"
+    r"experiments?)\s+(?:is|are|will be)\s+(?:needed|required|necessary)\b", re.I)
+
 _WORD = re.compile(r"[A-Za-z][A-Za-z0-9\-]+")
 _MARKER = re.compile(r"(?<![A-Za-z])(?:[A-Z]{2,}[A-Za-z0-9]*|[A-Za-z]+[0-9]+[A-Za-z0-9]*|"
                      r"[a-z]+[A-Z][A-Za-z]+|[A-Za-z]+-[A-Za-z]+)")
@@ -64,8 +75,11 @@ def check(text: str) -> SpecificityCheck:
                                    if w.lower() not in GENERIC and len(w) > 2
                                    and not LIMITATION.fullmatch(w)))
     markers = tuple(dict.fromkeys(_MARKER.findall(text)))
-    if not LIMITATION.search(text):
+    if not LIMITATION.search(text) and not GENERIC_FUTURE.search(text):
         return SpecificityCheck(False, "no limitation stated", specific, markers)
+    if (m := GENERIC_FUTURE.search(text)) and not markers:
+        return SpecificityCheck(False, f"open-ended future work: {m.group(0)!r}", specific,
+                                markers)
     if len(specific) >= MIN_SPECIFIC_TERMS or (
             markers and len(specific) >= MIN_SPECIFIC_WITH_MARKER):
         return SpecificityCheck(True, "", specific, markers)

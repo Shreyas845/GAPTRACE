@@ -73,10 +73,12 @@ domains:
       - EEG signal classification deep learning
       - breast cancer detection deep learning mammography
       - federated learning medical imaging
-      - explainable AI clinical decision support
-      # seed: the queries E1 formed for the breast-cancer idea (snapshot S-187dd33c98be6621)
+      # seed: the queries E1 formed for the breast-cancer idea (snapshot S-187dd33c98be6621).
+      # 18 Dec: two broad queries replaced by microwave sensing queries, because the first D3
+      # snapshot (S-199020d26de27883) had almost no microwave papers (see the expansion log).
       - microwave radiometry breast cancer
-      - microwave imaging cancer
+      - microwave imaging tumor detection
+      - passive microwave radiometry thermometry
       - non-invasive breast cancer screening
   cybersecurity_ml:
     id: D4

@@ -24,7 +24,11 @@ Nothing here changes e5-rules-3, its thresholds, gold files or the held-out set.
 
 ## Phase 2: build the 3 snapshots
 
-(Results are written below once each build ends; see the per-domain lines.)
+1. All three unmeasured domain snapshots built cleanly on 2026-12-17 with `evidence_mode: full_text` and no host breaker or 429 provider disablement (`scripts/domain_coverage.py`).
+2. D3 `healthcare_medical_ai` (`S-199020d26de27883`, resumed in `runs/domain_builds/healthcare_medical_ai.resume.log`, 10.9 min): 200 papers, 188 full text, 12 abstract-only (`parse_quarantined: 12`), 0 no text, date range 2018-01-01 to 2026-11-21, chunk data 30.0 MB; embedding resumed across an earlier server restart at `[6/9]`.
+3. D4 `cybersecurity_ml` (`S-a35e7c8555053bc5`, `--target-papers 100`, `runs/domain_builds/cybersecurity_ml.resume.log`, 18.9 min): 100 papers, 93 full text, 7 abstract-only (`pdf_failed: 1`, `parse_quarantined: 6`), 0 no text, date range 2018-01-15 to 2026-08-04, chunk data 16.8 MB.
+4. D5 `iot_edge_smart_energy` (`S-2157858a4b84cdbf`, `--target-papers 100`, `runs/domain_builds/iot_edge_smart_energy.resume.log`, 36.6 min): 100 papers, 92 full text, 8 abstract-only (`pdf_failed: 1`, `parse_quarantined: 7`), 0 no text, date range 2018-03-10 to 2026-05-10, chunk data 19.2 MB.
+5. Note: `tests/unit/test_routing.py` expects unpinned new domains to exercise the `no_snapshot` fallback, so the new snapshots are left unpinned in `data/snapshots/domains.yaml` and resolved automatically from Postgres (`_snapshots`). UNMEASURED DOMAIN: method is general; accuracy measured only on the original 2 domains.
 
 ## Phase 3: router, banners, UI selector
 
@@ -53,3 +57,37 @@ Nothing here changes e5-rules-3, its thresholds, gold files or the held-out set.
 ## UI export after restarts
 
 Jobs live in server memory, so after a restart a page that still held a job ID got a 404 JSON body, which the browser saved as pdf.json or md.json. Finished jobs now write `runs/jobs/<job_id>.run`, and export falls back to that run's folder under the same export gate. Test: tests/integration/test_api.py::test_exports_still_download_after_a_server_restart.
+
+## Phase C: breast-cancer rerun after gzip fix (port 8767)
+
+1. Run `R-01MA2FPYEBEPDR4B68BF5Q9ZPS` (job `R-01MA2FPYEA7E3S4V75H4MM7TRR`, 5113.7 s / 85.2 min) routed via `e1_label` (confidence 0.97) to D3 `healthcare_medical_ai`, snapshot `S-199020d26de27883` (`router-2`).
+2. Verdicts: 6 `UNDETERMINED`, 1 `OPEN`, 0 `INCOMPLETE` gaps (compared with `R-01MA1FYHJVFXRY2KEGPXSN9GZY`: 1 `UNDETERMINED`, 7 `INCOMPLETE` from `DecodingError`).
+3. Report checks: `"Evaluation basis (dev gold set)"` absent; banner `"Domain: Healthcare and medical AI (UNMEASURED: no gold rows, no accuracy claim)"` and the `UNMEASURED DOMAIN` snapshot line present.
+4. All frozen closure-condition numbers were grounded in the gap quote/source text (1 grounded number `'1'` in `K-f7cf7957e376e15e`); no `"study q"` text and no `"sub-Saharan"` or `"Finally, we discuss"` off-topic sentences appeared.
+5. Exports succeeded: `GET /api/runs/R-01MA2FPYEA7E3S4V75H4MM7TRR/export/pdf` (200, `Content-Disposition: attachment`, 235,434 bytes) and `/export/md` (200, `Content-Disposition: attachment`, 21,665 bytes).
+
+
+## Phase D: smoke tests through the UI path (port 8767)
+
+> **UNMEASURED DOMAIN: method is general; accuracy measured only on the original 2 domains.**
+> Progressive execution under the `2026-12-18 08:00 IST` deadline completed 7 of 9 ideas (`D2 nlp`, `D1 scm`, `D3 health 1`, `D4 cyber 1`, `D5 iot 1`, `outside`, `D3 health 2`), stopped `D5 iot 2` while still in `e5_verify` at `80.9 min` (`07:49 IST`), and left `D4 cyber 2` `not run`. Source: `runs/eval_scope/smoke_domains.jsonl` and `runs/<run_id>/{summary.json,report.md,contracts/}`.
+
+| Name | Domain (via) | Snapshot | Stopped early | Gap status counts | UNDETERMINED | Quotes verified/total (ev / rep) | INCOMPLETE reasons | Anything wrong in report | Run time |
+| --- | --- | --- | --- | --- | ---: | --- | --- | --- | ---: |
+| `D2 nlp` | `nlp` (`e1_label`, 0.97) | `S-b52ec2bcfe23c873` (`kept`) | `false` | `UNDETERMINED: 5, OPEN: 2` (`0` incomplete) | 5 | `87/87` / `20/20` | none | 1 condition number (`0.5` in `K-154626e9087f817d`) absent from gap quote and DB paper text; hyphenated/short gap statements (`"Di-"`, `"It"`) | 63.6 min |
+| `D1 scm` | `scm` (`e1_label`, 0.97) | `S-cf65e55767dd7a97` (`domain_snapshot`) | `false` | `OPEN: 3, UNDETERMINED: 5` (`0` incomplete) | 5 | `54/54` / `9/9` | none | Minor uncapitalized gap lead (`"production planning, ..."`) | 88.6 min |
+| `D3 health 1` | `healthcare_medical_ai` (`embedding`, 0.6799; E1 fallback `NoProviderAvailable`) | `S-199020d26de27883` (`domain_snapshot`) | `false` | `UNDETERMINED: 3, OPEN: 3` (`2` incomplete) | 3 | `22/22` / `8/8` | `NoProviderAvailable` (`google_ai_studio: HTTP 503`; `openrouter: HTTP 401`; `groq`: daily 429) | E1 fell back to rule baseline (1 claim); 2 gaps incomplete from LLM provider exhaustion (`groq` daily 429) | 53.1 min |
+| `D3 health 2` | `healthcare_medical_ai` (`e1_label`, 0.97) | `S-199020d26de27883` (`domain_snapshot`) | `false` | `UNDETERMINED: 8` (`0` incomplete) | 8 | `54/54` / `8/8` | none | Hyphenated gap fragments (`"More re-"`, `"clini-"`) | 47.0 min |
+| `D4 cyber 1` | `cybersecurity_ml` (`embedding`, 0.6461; E1 fallback `NoProviderAvailable`) | `S-a35e7c8555053bc5` (`domain_snapshot`) | `false` | `UNDETERMINED: 6, OPEN: 2` (`0` incomplete) | 6 | `46/46` / `8/8` | none | E1 fell back to rule baseline (1 claim) from `groq` daily 429; minor hyphenated gap (`"To re-"`) | 72.8 min |
+| `D4 cyber 2` | `not run` | `—` | `—` | `not run` | — | `—` | `—` | `not run` (omitted under progressive 08:00 IST deadline) | `not run` |
+| `D5 iot 1` | `iot_edge_smart_energy` (`embedding`, 0.6555; E1 fallback `NoProviderAvailable`) | `S-2157858a4b84cdbf` (`domain_snapshot`) | `false` | `UNDETERMINED: 2` (`2` incomplete) | 2 | `17/17` / `4/4` | `NoProviderAvailable` (`openrouter: 401`, `groq`: daily 429); `pool: RuntimeError: code=5: exception stack overflow!` | E1 fell back to rule baseline (1 claim); both gaps incomplete (LLM provider exhaustion + PyMuPDF stack overflow) | 17.3 min |
+| `D5 iot 2` | `—` (job `R-01MA3AFERVEKTKYEDDV081X078`) | `—` | `true` (08:00 IST cutoff) | did not finish (`e5_verify` at 80.9 min) | — | `—` | `—` | Stopped before 08:00 IST deadline while running `e5_verify` | >80.9 min (stopped) |
+| `outside` | `other` (`embedding`, max 0.3227 < 0.55; E1 fallback `NoProviderAvailable`) | `S-6a279f96ace6d04c` (`topic_snapshot_built`) | `false` | `UNDETERMINED: 2` (`0` incomplete) | 2 | `3/3` / `3/3` | none | Claim marked `PARTIALLY_ANTICIPATED` on a Pantheon cultural-impact paper (`gap_alignment=NONE_FOUND`, `UNANCHORED`); both extracted gaps came from an off-topic Turkish aqueduct AR preservation paper | 25.5 min |
+
+## 18 Dec: gap filters, citation grounding, D3 microwave queries
+
+1. `gap-specificity/0.2` (idea mode only): open-ended future-work sentences ("several potential variations of...", "more ... datasets are needed", "further research is needed") are rejected unless they name something concrete (a technical marker). Written from smoke-run sentences, not gold rows.
+2. Condition grounding (idea mode): citation markers such as `[1]` or `[3, 7-9]` are removed from the source text before checking numbers, so a small number in a condition is no longer "grounded" by a reference marker.
+3. A gap topic filter (cross-encoder score against the idea, cutoff `fact_min_relevance` -9.5) was tried and removed every gap in `R-01MA3JN4ZMDRD62BJSZGY5MGK0` (best score -10.3; the cutoff was calibrated on passages, single sentences score lower). It is now a logged feature only (`gap_specificity.topic_relevance`), never a filter, until a gap-level cutoff is calibrated on probes.
+4. D3 queries: two broad queries replaced by `microwave imaging tumor detection` and `passive microwave radiometry thermometry`; new snapshot `S-99dcae7068da6c7d` (8.5 min): 200 papers, 186 full text, 14 abstract-only; 4 titles contain "microwave" (0 in `S-199020d26de27883`). Existing snapshots untouched.
+5. Breast-cancer idea on the UI (`R-01MA3MDKPSHXZF207BTWA6BNWH`, 3.6 min with cached pools): 7 gaps, 6 UNDETERMINED, 1 OPEN, 0 incomplete; same gaps as `R-01MA3GENCQE5QX7BGN0Z9B80AR`. Reasons: entailment_below_partly (3), nli_only_no_extracted_evidence (3), coverage_full_text_papers 9<15 (1). No threshold or rule was changed. Also fixed: the time-cap test's float-rounding failure. Full suite 576 passed; ruff and mypy clean.
